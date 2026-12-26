@@ -30,6 +30,18 @@ Cross-platform encrypted file transfer & **Pool Folder Mesh Sync** for **macOS**
 
 ---
 
+## Using on iPhone / iPad (Safari Web Portal — No Sideloading)
+
+You can use **lanDrop** from any iPhone, iPad, or browser without installing an app or sideloading via Xcode:
+
+1. Run **lanDrop v1.1.0+** on your Mac or Windows PC.
+2. Open **Safari** on your iPhone/iPad and visit `https://<mac-or-pc-ip>:53317` (using either your **Tailscale `100.x.y.z`** IP or local **LAN** IP shown in the sidebar).
+3. Tap **Show Details → Visit this website** once to accept the local device's self-signed TLS certificate.
+4. Enter the **6-digit Pairing PIN** shown in `lanDrop` on your Mac/PC — you only need to pair once.
+5. **Send** photos, videos, or files straight to the host's **Drop Folder** or **Pool Folder** (auto-syncing to all devices), or **Download** any file from the **Pool Folder** onto your iPhone.
+
+---
+
 ## Running & Building from Source
 
 ### 1. Desktop (macOS & Windows)
