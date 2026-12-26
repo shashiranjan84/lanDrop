@@ -1,6 +1,6 @@
 {
   "name": "landrop-desktop",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "lanDrop — Encrypted Local Network & Tailscale VPN File Transfer (macOS, Windows, Android)",
   "main": "src/main.js",
   "scripts": {
@@ -33,7 +33,17 @@
       ],
       "category": "public.app-category.utilities",
       "extendInfo": {
-        "NSLocalNetworkUsageDescription": "lanDrop needs local network access to discover and transfer encrypted files to nearby devices on your Wi-Fi or Ethernet."
+        "NSLocalNetworkUsageDescription": "lanDrop needs local network access to discover and transfer encrypted files to nearby devices on your Wi-Fi or Ethernet.",
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "Any File",
+            "CFBundleTypeRole": "Viewer",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": [
+              "public.item"
+            ]
+          }
+        ]
       }
     },
     "win": {

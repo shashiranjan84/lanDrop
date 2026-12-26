@@ -25,8 +25,9 @@
           <button id="btn-refresh" class="btn-icon" title="Refresh network &amp; peers">↻</button>
         </div>
         <div class="field-row">
-          <input id="device-name" type="text" placeholder="Device name" />
-          <button id="btn-save-name" class="btn-secondary btn-sm">Save</button>
+          <input id="device-name" type="text" placeholder="Device name" readonly />
+          <button id="btn-save-name" class="btn-secondary btn-sm hidden" title="Save device name">Save</button>
+          <button id="btn-edit-name" class="btn-secondary btn-sm btn-icon-sq" title="Edit device name">✎</button>
         </div>
         <div class="bind-box">
           <label for="bind-interface" class="label">Bind Interface</label>
@@ -74,6 +75,16 @@
           <div class="empty-sm">No paired devices yet</div>
         </div>
       </section>
+
+      <!-- OS Right-Click Integration -->
+      <section id="os-integration-card" class="card hidden">
+        <div class="card-header">
+          <h2>Right-Click Menu</h2>
+          <span id="ctx-menu-status" class="pill">Off</span>
+        </div>
+        <p id="ctx-menu-hint" class="hint">Add "Send via lanDrop" to Finder Quick Actions.</p>
+        <button id="btn-toggle-ctx-menu" class="btn-secondary btn-full">Enable Right-Click Menu</button>
+      </section>
     </aside>
 
     <!-- Main Area: Mode Switcher, Drop & Send, Pool Sync -->
@@ -97,6 +108,18 @@
 
       <!-- Incoming Approval Banner (only shown when Auto-save is OFF) -->
       <div id="incoming-requests" class="incoming-requests"></div>
+
+      <!-- Queued Files Banner (shown when launched via Finder Quick Action / Explorer Right-Click) -->
+      <div id="queued-files-banner" class="queued-banner hidden">
+        <div class="queued-info">
+          <strong id="queued-title">⚡ Ready to Send (0 files)</strong>
+          <div id="queued-names" class="peer-sub"></div>
+        </div>
+        <div class="incoming-actions">
+          <button id="btn-clear-queue" class="btn-secondary btn-sm">Clear</button>
+          <button id="btn-send-queued" class="btn-primary btn-sm">Send to Selected →</button>
+        </div>
+      </div>
 
       <!-- Peers Grid -->
       <section class="section">

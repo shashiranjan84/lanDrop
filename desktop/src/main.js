@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, clipboard, dialog, ipcMain, shell, systemPreferences } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Notification, powerMonitor, shell, systemPreferences } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const { loadOrCreateCert } = require('./cert');
@@ -11,6 +11,14 @@ const { LanDropClient } = require('./client');
 const { PoolSyncManager } = require('./pool');
 const { SecretVault, generateStrongPassword } = require('./secrets');
 const { verifySystemUser } = require('./os-auth');
+const { LocalRpcServer } = require('./local-rpc');
+const {
+  getContextMenuStatus,
+  installContextMenu,
+  uninstallContextMenu,
+  consumeFinderQueue,
+  extractSendPathsFromArgv,
+} = require('./context-menu');
 
 let mainWindow = null;
 let configStore = null;
@@ -20,6 +28,9 @@ let discovery = null;
 let client = null;
 let poolManager = null;
 let secretVault = null;
+let localRpc = null;
+let queueWatcher = null;
+let queuedFiles = []; // [{ path, name, size, isDir }]
 let clipboardClearTimer = null;
 let lastCopiedSecret = null;
 let activePort = 53317;
@@ -29,6 +40,52 @@ function sendToUI(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(channel, payload);
   }
+}
+
+function enqueueFilesForSend(paths) {
+  if (!Array.isArray(paths) || !paths.length) return;
+  const existingSet = new Set(queuedFiles.map((f) => f.path));
+  let added = false;
+  for (const p of paths) {
+    if (!p || existingSet.has(p) || !fs.existsSync(p)) continue;
+    try {
+      const st = fs.statSync(p);
+      queuedFiles.push({
+        path: p,
+        name: path.basename(p),
+        size: st.isFile() ? st.size : 0,
+        isDir: st.isDirectory(),
+      });
+      existingSet.add(p);
+      added = true;
+    } catch {}
+  }
+  if (added) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+    sendToUI('queued-files-updated', queuedFiles);
+  }
+}
+
+function checkFinderQueue() {
+  if (!configStore) return;
+  const paths = consumeFinderQueue(configStore.dataDir);
+  if (paths.length) enqueueFilesForSend(paths);
+}
+
+function startQueueWatcher() {
+  if (!configStore) return;
+  try {
+    queueWatcher = fs.watch(configStore.dataDir, (_event, filename) => {
+      if (filename === '.finder-queue') {
+        setTimeout(checkFinderQueue, 80);
+      }
+    });
+    queueWatcher.on('error', () => {});
+  } catch {}
 }
 
 async function startServices() {
@@ -60,7 +117,18 @@ async function startServices() {
   server.secretVault = secretVault;
 
   discovery.on('peers-updated', (peers) => sendToUI('peers-updated', peers));
-  discovery.on('addresses-updated', (addresses) => sendToUI('addresses-updated', addresses));
+  discovery.on('addresses-updated', async (addresses) => {
+    sendToUI('addresses-updated', addresses);
+    // If the user's chosen Bind Interface just appeared (e.g. Tailscale reconnected) while we were on fallback, rebind cleanly!
+    const wanted = configStore.getAll().bindAddress || '0.0.0.0';
+    if (wanted !== '0.0.0.0' && activeBindAddress !== wanted && addresses.some((a) => a.address === wanted)) {
+      try {
+        const bound = await server.restart(activePort, wanted);
+        activePort = bound.port;
+        activeBindAddress = bound.host;
+      } catch {}
+    }
+  });
   discovery.on('trusted-updated', (list) => sendToUI('trusted-updated', list));
   poolManager.on('pool-updated', (poolState) => sendToUI('pool-updated', poolState));
   secretVault.on('vault-updated', (list) => sendToUI('secrets-updated', list));
@@ -78,6 +146,28 @@ async function startServices() {
 
   discovery.start();
   poolManager.start();
+
+  localRpc = new LocalRpcServer({
+    dataDir: configStore.dataDir,
+    discovery,
+    client,
+    onProgress: (p) => sendToUI('send-progress', p),
+    onStatus: (s) => sendToUI('send-status', s),
+    onSentNotification: ({ fileCount, succeeded, failed }) => {
+      if (Notification.isSupported()) {
+        const title = failed.length ? 'lanDrop — Transfer Issue' : 'lanDrop — Sent ✓';
+        const body = failed.length
+          ? `Sent to: ${succeeded.join(', ') || 'none'}. Failed: ${failed.join('; ')}`
+          : `Sent ${fileCount} item${fileCount === 1 ? '' : 's'} to ${succeeded.join(', ')}`;
+        new Notification({ title, body }).show();
+      }
+    },
+  });
+  await localRpc.start();
+
+  startQueueWatcher();
+  checkFinderQueue();
+  enqueueFilesForSend(extractSendPathsFromArgv(process.argv));
 }
 
 function createWindow() {
@@ -96,6 +186,13 @@ function createWindow() {
   });
 
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+  mainWindow.on('focus', () => checkFinderQueue());
+  mainWindow.webContents.on('did-finish-load', () => {
+    checkFinderQueue();
+    if (queuedFiles.length) {
+      sendToUI('queued-files-updated', queuedFiles);
+    }
+  });
 }
 
 function registerIpc() {
@@ -113,6 +210,8 @@ function registerIpc() {
       savedPeers: configStore.getSavedPeers(),
       pool: poolManager.getUiState(),
       secrets: secretVault.listMetadata(),
+      contextMenu: getContextMenuStatus(),
+      queuedFiles,
     };
   });
 
@@ -379,6 +478,20 @@ function registerIpc() {
     return secretVault.listMetadata();
   });
 
+  ipcMain.handle('install-context-menu', () => {
+    return installContextMenu({ execPath: process.execPath, dataDir: configStore.dataDir });
+  });
+
+  ipcMain.handle('uninstall-context-menu', () => {
+    return uninstallContextMenu(configStore.dataDir);
+  });
+
+  ipcMain.handle('clear-queued-files', () => {
+    queuedFiles = [];
+    sendToUI('queued-files-updated', queuedFiles);
+    return queuedFiles;
+  });
+
   ipcMain.handle('refresh-discovery', async () => {
     discovery.broadcastPresence();
     await discovery.pollSavedPeers();
@@ -389,11 +502,40 @@ function registerIpc() {
   });
 }
 
+let servicesCleanedUp = false;
+async function cleanupServices() {
+  if (servicesCleanedUp) return;
+  servicesCleanedUp = true;
+  if (localRpc) await localRpc.stop();
+  if (queueWatcher) {
+    try { queueWatcher.close(); } catch {}
+    queueWatcher = null;
+  }
+  if (clipboardClearTimer) clearTimeout(clipboardClearTimer);
+  try {
+    if (lastCopiedSecret && clipboard.readText() === lastCopiedSecret) {
+      clipboard.clear();
+    }
+  } catch {}
+  if (secretVault) secretVault.burnAll();
+  if (poolManager) poolManager.stop();
+  if (discovery) discovery.stop();
+  if (server) await server.stop();
+}
+
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  // Handle macOS "Open With -> lanDrop" or Dock drag-and-drop
+  app.on('open-file', (event, filePath) => {
+    event.preventDefault();
+    if (filePath) enqueueFilesForSend([filePath]);
+  });
+
+  app.on('second-instance', (_event, argv) => {
+    const incoming = extractSendPathsFromArgv(argv);
+    if (incoming.length) enqueueFilesForSend(incoming);
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
@@ -405,22 +547,37 @@ if (!gotSingleInstanceLock) {
     registerIpc();
     createWindow();
 
+    // After waking from sleep, verify server listener & refresh discovery automatically
+    powerMonitor.on('resume', async () => {
+      try {
+        const cfg = configStore.getAll();
+        const bound = await server.restart(activePort, cfg.bindAddress || '0.0.0.0');
+        activePort = bound.port;
+        activeBindAddress = bound.host;
+      } catch {}
+      if (discovery) {
+        discovery.broadcastPresence();
+        discovery.pollSavedPeers();
+      }
+    });
+
     app.on('activate', () => {
+      checkFinderQueue();
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
+  });
+
+  app.on('before-quit', async () => {
+    await cleanupServices();
   });
 }
 
 app.on('window-all-closed', async () => {
-  if (clipboardClearTimer) clearTimeout(clipboardClearTimer);
-  try {
-    if (lastCopiedSecret && clipboard.readText() === lastCopiedSecret) {
-      clipboard.clear();
-    }
-  } catch {}
-  if (secretVault) secretVault.burnAll();
-  if (poolManager) poolManager.stop();
-  if (discovery) discovery.stop();
-  if (server) await server.stop();
-  if (process.platform !== 'darwin') app.quit();
+  // On macOS, closing the window keeps lanDrop alive in the Dock so it continues
+  // receiving files, syncing Pool Folder, and handling Finder Right-Click sends!
+  // Only shut down services on Windows/Linux (or on macOS when actually quitting via before-quit).
+  if (process.platform !== 'darwin') {
+    await cleanupServices();
+    app.quit();
+  }
 });

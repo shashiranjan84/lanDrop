@@ -15,6 +15,8 @@ const state = {
   revealedSecrets: new Map(), // secretId -> { username, password, note, hideAt }
   secretSelectedPeers: new Set(),
   secretTtlSeconds: 300,
+  contextMenu: null,
+  queuedFiles: [],
   activeTab: 'drop',
 };
 
@@ -213,7 +215,49 @@ function renderPeers() {
   updateDropZoneLabels();
 }
 
+function renderContextMenuCard() {
+  const cm = state.contextMenu;
+  const card = $('os-integration-card');
+  if (!card || !cm || !cm.supported) {
+    if (card) card.classList.add('hidden');
+    return;
+  }
+  card.classList.remove('hidden');
+  const pill = $('ctx-menu-status');
+  pill.textContent = cm.installed ? 'Enabled ✓' : 'Off';
+  pill.className = `pill ${cm.installed ? 'paired' : ''}`;
+  $('ctx-menu-hint').textContent =
+    cm.platform === 'macOS'
+      ? 'Adds "Send via lanDrop" to Finder Right-Click → Quick Actions.'
+      : 'Adds "Send via lanDrop" to Explorer Right-Click & "Send to" menu.';
+  $('btn-toggle-ctx-menu').textContent = cm.installed
+    ? 'Remove Right-Click Menu'
+    : `Enable ${cm.label}`;
+}
+
+function renderQueuedFiles() {
+  const banner = $('queued-files-banner');
+  if (!banner) return;
+  const items = state.queuedFiles || [];
+  if (!items.length) {
+    banner.classList.add('hidden');
+    return;
+  }
+  banner.classList.remove('hidden');
+  const totalBytes = items.reduce((s, f) => s + (f.size || 0), 0);
+  $('queued-title').textContent = `⚡ Ready to Send (${items.length} item${items.length > 1 ? 's' : ''}${totalBytes ? ` · ${formatBytes(totalBytes)}` : ''})`;
+  const preview = items.slice(0, 4).map((f) => f.name).join(', ') + (items.length > 4 ? ` +${items.length - 4} more` : '');
+  $('queued-names').textContent = preview;
+
+  const selectedCount = getSelectedPeers().filter((p) => p.trusted).length;
+  $('btn-send-queued').textContent =
+    selectedCount === 0
+      ? 'Select Device(s) Below'
+      : `Send to ${selectedCount} Device${selectedCount > 1 ? 's' : ''} →`;
+}
+
 function updateDropZoneLabels() {
+  renderQueuedFiles();
   const selected = getSelectedPeers().filter((p) => p.trusted);
   const allPaired = state.peers.filter((p) => p.trusted);
   const selectAllBtn = $('btn-select-all');
@@ -693,6 +737,8 @@ async function init() {
   state.trustedDevices = initial.trustedDevices;
   state.pool = initial.pool;
   state.secrets = initial.secrets || [];
+  state.contextMenu = initial.contextMenu || null;
+  state.queuedFiles = initial.queuedFiles || [];
 
   $('device-name').value = initial.config.deviceName;
   $('device-fingerprint').textContent = initial.fingerprint;
@@ -707,6 +753,8 @@ async function init() {
   renderPeers();
   renderPool();
   renderSecrets();
+  renderContextMenuCard();
+  renderQueuedFiles();
 
   // Live 1-second expiry countdown ticker for active secrets
   setInterval(() => {
@@ -758,6 +806,17 @@ async function init() {
         $('clipboard-status').textContent = '';
       }
     }, 3000);
+  });
+
+  window.landrop.onEvent('queued-files-updated', (items) => {
+    state.queuedFiles = items || [];
+    if (state.queuedFiles.length > 0 && state.activeTab !== 'drop') {
+      setActiveTab('drop');
+    }
+    renderQueuedFiles();
+    if (state.queuedFiles.length > 0) {
+      showToast(`⚡ ${state.queuedFiles.length} item(s) queued — pick device(s) & click Send`);
+    }
   });
 
   window.landrop.onEvent('addresses-updated', (addresses) => {
@@ -814,16 +873,58 @@ async function init() {
     renderTransfers();
   });
 
-  // UI actions
+  // UI actions — Device Name (Edit ✎ → Save → ✓ + ✎)
+  const nameInput = $('device-name');
+  const btnSaveName = $('btn-save-name');
+  const btnEditName = $('btn-edit-name');
+
+  const setDeviceNameMode = (mode) => {
+    // mode: 'view' | 'edit' | 'saved'
+    if (mode === 'edit') {
+      nameInput.readOnly = false;
+      btnSaveName.textContent = 'Save';
+      btnSaveName.classList.remove('hidden', 'btn-saved-tick');
+      btnSaveName.disabled = false;
+      btnEditName.classList.add('hidden');
+      nameInput.focus();
+      nameInput.select();
+    } else if (mode === 'saved') {
+      nameInput.readOnly = true;
+      nameInput.blur();
+      btnSaveName.textContent = '✓';
+      btnSaveName.classList.remove('hidden');
+      btnSaveName.classList.add('btn-saved-tick');
+      btnSaveName.disabled = true;
+      btnEditName.classList.remove('hidden');
+    } else {
+      nameInput.readOnly = true;
+      nameInput.blur();
+      btnSaveName.classList.add('hidden');
+      btnSaveName.classList.remove('btn-saved-tick');
+      btnSaveName.disabled = false;
+      btnEditName.classList.remove('hidden');
+    }
+  };
+  setDeviceNameMode('view');
+
   const saveDeviceName = async () => {
-    const name = $('device-name').value.trim();
+    if (nameInput.readOnly) return;
+    const name = nameInput.value.trim();
     if (!name) return;
     await window.landrop.updateSettings({ deviceName: name });
+    if (state.config) state.config.deviceName = name;
+    setDeviceNameMode('saved');
     showToast(`Renamed device to "${name}"`);
   };
-  $('btn-save-name').addEventListener('click', saveDeviceName);
-  $('device-name').addEventListener('keydown', (e) => {
+
+  btnEditName.addEventListener('click', () => setDeviceNameMode('edit'));
+  btnSaveName.addEventListener('click', saveDeviceName);
+  nameInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') saveDeviceName();
+    if (e.key === 'Escape' && !nameInput.readOnly) {
+      if (state.config) nameInput.value = state.config.deviceName;
+      setDeviceNameMode('view');
+    }
   });
 
   $('bind-interface').addEventListener('change', async (e) => {
@@ -975,6 +1076,45 @@ async function init() {
       if (v.done) state.transfers.delete(k);
     }
     renderTransfers();
+  });
+
+  // Right-Click OS Integration toggle & Queued Files actions
+  $('btn-toggle-ctx-menu').addEventListener('click', async () => {
+    try {
+      if (state.contextMenu && state.contextMenu.installed) {
+        state.contextMenu = await window.landrop.uninstallContextMenu();
+        showToast('Removed "Send via lanDrop" from right-click menu');
+      } else {
+        state.contextMenu = await window.landrop.installContextMenu();
+        const tip =
+          state.contextMenu && state.contextMenu.platform === 'Windows'
+            ? 'Installed! Right-click any file → Send via lanDrop (or Send to → lanDrop)'
+            : 'Installed! Right-click any file → Quick Actions → Send via lanDrop';
+        showToast(tip);
+      }
+      renderContextMenuCard();
+    } catch (err) {
+      const msg = String(err?.message || err).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '');
+      showToast(`Failed: ${msg}`);
+    }
+  });
+
+  $('btn-clear-queue').addEventListener('click', async () => {
+    state.queuedFiles = await window.landrop.clearQueuedFiles();
+    renderQueuedFiles();
+  });
+
+  $('btn-send-queued').addEventListener('click', async () => {
+    const targets = getSelectedPeers().filter((p) => p.trusted);
+    if (!targets.length) {
+      showToast('Select at least one paired device below first');
+      return;
+    }
+    const paths = (state.queuedFiles || []).map((f) => f.path);
+    if (!paths.length) return;
+    state.queuedFiles = await window.landrop.clearQueuedFiles();
+    renderQueuedFiles();
+    await triggerSendMany(targets, paths);
   });
 
   // Tab switcher & Pool Sync actions

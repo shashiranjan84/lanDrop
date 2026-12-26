@@ -209,8 +209,21 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
         etDeviceName.setTextColor(Color.WHITE);
         etDeviceName.setHintTextColor(Color.parseColor("#64748B"));
         etDeviceName.setSingleLine(true);
+        etDeviceName.setEnabled(false);
         etDeviceName.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         Button btnSaveName = makeButton("Save", "#1E293B");
+        btnSaveName.setVisibility(View.GONE);
+        Button btnEditName = makeButton("✎", "#1E293B");
+        btnEditName.setOnClickListener(v -> {
+            etDeviceName.setEnabled(true);
+            etDeviceName.requestFocus();
+            etDeviceName.setSelection(etDeviceName.getText().length());
+            btnSaveName.setText("Save");
+            btnSaveName.setTextColor(Color.WHITE);
+            btnSaveName.setEnabled(true);
+            btnSaveName.setVisibility(View.VISIBLE);
+            btnEditName.setVisibility(View.GONE);
+        });
         btnSaveName.setOnClickListener(v -> {
             if (service == null) return;
             String newName = etDeviceName.getText().toString().trim();
@@ -219,10 +232,17 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
             if (service.getDiscovery() != null) {
                 bg.execute(() -> service.getDiscovery().broadcastPresence());
             }
+            etDeviceName.setEnabled(false);
+            btnSaveName.setText("✓");
+            btnSaveName.setTextColor(Color.parseColor("#10B981"));
+            btnSaveName.setEnabled(false);
+            btnSaveName.setVisibility(View.VISIBLE);
+            btnEditName.setVisibility(View.VISIBLE);
             Toast.makeText(this, "Renamed device to \"" + newName + "\"", Toast.LENGTH_SHORT).show();
         });
         nameRow.addView(etDeviceName);
         nameRow.addView(btnSaveName);
+        nameRow.addView(btnEditName);
         bindCard.addView(nameRow);
 
         TextView bindTitle = makeSectionTitle("BIND INTERFACE (LOCAL / TAILSCALE)");
