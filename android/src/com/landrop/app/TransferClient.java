@@ -206,6 +206,50 @@ public class TransferClient {
         if (cb != null) cb.onStatus("Sent " + items.size() + " file(s) to " + peer.name);
     }
 
+    public static void sendSecret(
+            ConfigStore config,
+            DiscoveryManager.Peer peer,
+            String label,
+            String username,
+            String password,
+            String note,
+            int ttlSeconds,
+            boolean burnAfterRead) throws Exception {
+        ConfigStore.TrustedDevice td = config.getTrustedDevice(peer.deviceId);
+        if (td == null || td.outgoingToken == null || td.outgoingToken.isEmpty()) {
+            throw new Exception("Peer is not paired. Enter their 6-digit PIN first.");
+        }
+        if (password == null || password.isEmpty()) {
+            throw new Exception("Password cannot be empty");
+        }
+
+        String secretId = java.util.UUID.randomUUID().toString();
+        JSONObject envelope = SecretVault.encryptEnvelope(
+                td.outgoingToken, secretId, ttlSeconds, label, username, password, note, burnAfterRead);
+
+        SSLContext sc = TlsHelper.createPinningClientSslContext(td.fingerprint);
+        List<String> candidates = new ArrayList<>();
+        if (peer.verifiedHost != null && !peer.verifiedHost.isEmpty()) candidates.add(peer.verifiedHost);
+        if (peer.host != null && !candidates.contains(peer.host)) candidates.add(peer.host);
+        for (String h : peer.hosts) {
+            if (h != null && !h.isEmpty() && !candidates.contains(h)) candidates.add(h);
+        }
+
+        Exception lastErr = null;
+        for (String candidate : candidates) {
+            try {
+                postJson("https://" + candidate + ":" + peer.port + "/api/secret/send",
+                        envelope, sc, td.outgoingToken, config.getDeviceId());
+                peer.host = candidate;
+                peer.verifiedHost = candidate;
+                return;
+            } catch (java.io.IOException ioe) {
+                lastErr = ioe;
+            }
+        }
+        throw lastErr != null ? lastErr : new Exception("Could not reach peer on any known IP");
+    }
+
     private static void uploadSingleUri(
             ContentResolver cr,
             String host,

@@ -113,6 +113,7 @@ body {
 
 input[type="text"],
 input[type="number"],
+input[type="password"],
 select {
   background: var(--bg);
   border: 1px solid var(--border);
@@ -374,6 +375,133 @@ input:focus {
 
 .pool-drop-zone {
   padding: 18px 16px;
+}
+
+.secret-compose-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.label-sm {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.secret-targets-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.secret-peers-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.secret-peer-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  padding: 5px 11px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.secret-peer-pill.checked {
+  border-color: var(--accent);
+  background: rgba(59, 130, 246, 0.14);
+}
+
+.secret-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.secret-options-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.expiry-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chip {
+  background: var(--bg);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  padding: 4px 10px;
+  border-radius: 99px;
+  font-size: 12px;
+}
+
+.chip.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.secret-item-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.secret-item-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.secret-value-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13.5px;
+  word-break: break-all;
+}
+
+.secret-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pill.burn {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+}
+
+.pill.timer {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--amber);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 .add-peer-form {

@@ -19,6 +19,10 @@ Cross-platform encrypted file transfer & **Pool Folder Mesh Sync** for **macOS**
 - **Multi-Device Parallel Send**: Check multiple paired devices (or click **Select All Paired**) to send files in parallel, or drop directly onto a single device card to target just that machine.
 - **Custom Drop Folder**: Pick any destination folder on macOS, Windows, or Android (via Storage Access Framework) — all received files save straight there with extension-preserving deduplication (`photo (1).jpg`), plus one-click **Show** and **Delete**.
 - **Pool Folder Mesh Sync**: Designate a shared **Pool Folder** on each device and toggle **Sync ON** — files and nested subfolders automatically sync across every synced device over TLS, with safe-delete `.pool-trash` on filesystem deletes, permanent mesh delete from the UI, and keep-both conflict copies (`file (conflict - peer).ext`).
+- **Encrypted Password / Secret Sharing (`v2.0.0`)**: Share passwords, usernames, and notes between paired devices double-encrypted with **TLS 1.3 + AES-256-GCM**:
+  - **RAM-Only Vault**: Never written to disk; wiped on expiry or app quit.
+  - **Native OS Authentication Gate**: Requires Touch ID / macOS login password, Windows Hello / Windows password, Linux Polkit, or Android PIN / biometrics before revealing (`👁`) or copying.
+  - **Self-Expiring & One-Time**: `1m`, `5m`, `15m`, or `1h` expiry timers, optional **Burn after first view/copy**, **Burn Now**, CSPRNG strong password generator, and **30-second clipboard auto-clear**.
 - **Bind Interface Control**: Bind strictly to **Tailscale (`100.x.y.z`)**, a specific **LAN** interface, or **All Interfaces**, with automatic Tailscale tailnet discovery and peer-to-peer announce.
 - **Drag & Drop + Share Sheet**:
   - **Desktop**: Drag & drop single files, multiple files, or folders onto any device card, the main drop zone, or the Pool drop zone.
@@ -51,11 +55,12 @@ npm install
 npm start
 ```
 
-Run automated TLS + pairing + multi-device + 3-device Pool Sync tests:
+Run automated TLS + pairing + multi-device + 3-device Pool Sync + Encrypted Secrets tests:
 ```bash
 cd desktop
 node test/transfer.test.js
 node test/pool.test.js
+node test/secrets.test.js
 ```
 
 Package installers:

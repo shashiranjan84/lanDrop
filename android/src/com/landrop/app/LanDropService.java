@@ -38,6 +38,8 @@ public class LanDropService extends Service {
         void onIncomingTransfer(String transferId, String fromName, int fileCount, long totalBytes);
         void onReceiveProgress(String fileName, String fromName, long received, long total, boolean done);
         void onPoolUpdated(List<PoolSyncManager.PoolEntry> activeFiles, long totalBytes, String statusText);
+        void onSecretsUpdated(List<SecretVault.SecretMeta> secrets);
+        void onSecretReceived(SecretVault.SecretMeta meta);
         void onLog(String msg);
     }
 
@@ -65,6 +67,7 @@ public class LanDropService extends Service {
     private TlsHelper tls;
     private DiscoveryManager discovery;
     private PoolSyncManager poolSync;
+    private SecretVault secretVault;
     private SSLServerSocket serverSocket;
     private WifiManager.MulticastLock multicastLock;
     private ExecutorService pool;
@@ -106,6 +109,11 @@ public class LanDropService extends Service {
                     if (l != null) l.onPoolUpdated(files, bytes, st);
                 });
                 poolSync.start();
+
+                secretVault = new SecretVault(secrets -> {
+                    UiListener l = uiListener;
+                    if (l != null) l.onSecretsUpdated(secrets);
+                });
 
                 startAcceptLoop();
             } catch (Exception e) {
@@ -170,6 +178,7 @@ public class LanDropService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        if (secretVault != null) secretVault.burnAll();
         if (poolSync != null) poolSync.stop();
         if (discovery != null) discovery.stop();
         if (multicastLock != null && multicastLock.isHeld()) {
@@ -190,11 +199,15 @@ public class LanDropService extends Service {
         if (l != null && poolSync != null) {
             poolSync.emitStatus();
         }
+        if (l != null && secretVault != null) {
+            secretVault.emitUpdate();
+        }
     }
 
     public ConfigStore getConfig() { return config; }
     public DiscoveryManager getDiscovery() { return discovery; }
     public PoolSyncManager getPoolSync() { return poolSync; }
+    public SecretVault getSecretVault() { return secretVault; }
     public String getFingerprint() { return tls != null ? tls.fingerprint : "Generating..."; }
 
     public synchronized String getPin() {
@@ -313,8 +326,57 @@ public class LanDropService extends Service {
                 return;
             }
 
+            if ("POST".equals(method) && "/api/secret/send".equals(path)) {
+                handleSecretSend(in, out, headers, contentLength);
+                return;
+            }
+
             writeJson(out, 404, new JSONObject().put("error", "Not found"));
         } catch (Exception ignored) {}
+    }
+
+    private void handleSecretSend(InputStream in, OutputStream out, Map<String, String> headers, long len) throws Exception {
+        ConfigStore.TrustedDevice sender = authenticate(headers);
+        if (sender == null) {
+            writeJson(out, 401, new JSONObject().put("error", "Unauthorized"));
+            return;
+        }
+        if (secretVault == null) {
+            writeJson(out, 503, new JSONObject().put("error", "Secret vault unavailable"));
+            return;
+        }
+        JSONObject body = new JSONObject(new String(readExact(in, (int) Math.min(len, 65536)), StandardCharsets.UTF_8));
+        String secretId = body.optString("secretId", "");
+        int ttlSeconds = body.optInt("ttlSeconds", 300);
+        boolean burnAfterRead = body.optBoolean("burnAfterRead", false);
+        String salt = body.optString("salt", "");
+        String iv = body.optString("iv", "");
+        String ciphertext = body.optString("ciphertext", "");
+        String tag = body.optString("tag", "");
+        if (secretId.isEmpty() || salt.isEmpty() || iv.isEmpty() || ciphertext.isEmpty() || tag.isEmpty()) {
+            writeJson(out, 400, new JSONObject().put("error", "Invalid encrypted secret envelope"));
+            return;
+        }
+
+        JSONObject payload;
+        try {
+            payload = SecretVault.decryptEnvelope(sender.incomingToken, secretId, ttlSeconds, salt, iv, ciphertext, tag);
+        } catch (Exception e) {
+            writeJson(out, 422, new JSONObject().put("error", "AES-256-GCM verification failed"));
+            return;
+        }
+
+        SecretVault.SecretMeta meta = secretVault.storeIncoming(
+                secretId, sender.deviceId, sender.name, ttlSeconds, burnAfterRead, payload);
+        UiListener l = uiListener;
+        if (l != null) l.onSecretReceived(meta);
+        emitLog("Received encrypted secret \"" + meta.label + "\" from " + sender.name);
+
+        JSONObject resp = new JSONObject();
+        resp.put("ok", true);
+        resp.put("secretId", meta.secretId);
+        resp.put("expiresAt", meta.expiresAt);
+        writeJson(out, 200, resp);
     }
 
     private void handlePoolManifest(OutputStream out, Map<String, String> headers) throws Exception {

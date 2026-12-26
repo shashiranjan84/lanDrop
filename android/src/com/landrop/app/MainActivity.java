@@ -2,7 +2,10 @@ package com.landrop.app;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.KeyguardManager;
 import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -13,7 +16,10 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
+import android.os.PersistableBundle;
 import android.text.InputType;
 import android.view.DragEvent;
 import android.view.Gravity;
@@ -41,6 +47,7 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
     private static final int REQ_PICK_FOLDER = 1001;
     private static final int REQ_PICK_FILES = 1002;
     private static final int REQ_PICK_POOL_FOLDER = 1003;
+    private static final int REQ_AUTH_SECRET = 1004;
 
     private LanDropService service;
     private boolean bound = false;
@@ -58,6 +65,11 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
     private TextView tvPoolStatus;
     private LinearLayout poolFilesContainer;
     private Switch swPoolSync;
+    private LinearLayout secretsContainer;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private String pendingAuthSecretId = null;
+    private String pendingAuthAction = null; // "reveal" | "copy"
+    private String lastCopiedSecret = null;
     private LinearLayout peersContainer;
     private TextView tvSelectedPeer;
     private TextView tvProgressLabel;
@@ -338,6 +350,31 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
         poolCard.addView(poolFilesContainer);
         root.addView(poolCard);
 
+        // Card 2c: Encrypted Secrets (RAM-Only + Device Auth)
+        LinearLayout secretsCard = makeCard();
+        LinearLayout secHeader = new LinearLayout(this);
+        secHeader.setOrientation(LinearLayout.HORIZONTAL);
+        secHeader.setGravity(Gravity.CENTER_VERTICAL);
+        TextView secTitle = makeSectionTitle("ENCRYPTED SECRETS (RAM-ONLY · PIN/BIOMETRIC)");
+        secTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Button btnSendSecret = makeButton("+ Send Secret", "#2563EB");
+        btnSendSecret.setTextSize(12);
+        btnSendSecret.setOnClickListener(v -> showSendSecretDialog());
+        secHeader.addView(secTitle);
+        secHeader.addView(btnSendSecret);
+        secretsCard.addView(secHeader);
+
+        secretsContainer = new LinearLayout(this);
+        secretsContainer.setOrientation(LinearLayout.VERTICAL);
+        TextView emptySec = new TextView(this);
+        emptySec.setText("No active secrets in RAM. Received passwords auto-expire.");
+        emptySec.setTextColor(Color.parseColor("#64748B"));
+        emptySec.setTextSize(12);
+        emptySec.setPadding(0, dp(6), 0, 0);
+        secretsContainer.addView(emptySec);
+        secretsCard.addView(secretsContainer);
+        root.addView(secretsCard);
+
         // Card 3: Add Tailscale / LAN Peer
         LinearLayout addCard = makeCard();
         addCard.addView(makeSectionTitle("ADD PEER (TAILSCALE 100.X.Y.Z OR LAN IP)"));
@@ -603,9 +640,193 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
         });
     }
 
+    private void showSendSecretDialog() {
+        List<DiscoveryManager.Peer> targets = getSelectedPairedPeers();
+        if (targets.isEmpty()) {
+            Toast.makeText(this, "Select at least one paired device first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = dp(16);
+        box.setPadding(p, dp(8), p, dp(8));
+
+        EditText etLabel = new EditText(this);
+        etLabel.setHint("Label (e.g. Wi-Fi Password)");
+        EditText etUser = new EditText(this);
+        etUser.setHint("Username / Email (optional)");
+        EditText etPass = new EditText(this);
+        etPass.setHint("Password or secret");
+        etPass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        EditText etNote = new EditText(this);
+        etNote.setHint("Note (optional)");
+
+        Button btnGen = makeButton("Generate Strong Password", "#1E293B");
+        btnGen.setOnClickListener(v -> {
+            etPass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+            etPass.setText(SecretVault.generateStrongPassword(20));
+        });
+
+        Spinner spTtl = new Spinner(this);
+        String[] ttlLabels = new String[]{"Expires in 1 min", "Expires in 5 min", "Expires in 15 min", "Expires in 1 hour"};
+        int[] ttlValues = new int[]{60, 300, 900, 3600};
+        ArrayAdapter<String> ttlAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, ttlLabels);
+        ttlAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spTtl.setAdapter(ttlAdapter);
+        spTtl.setSelection(1);
+
+        Switch swBurn = new Switch(this);
+        swBurn.setText("Burn after first view/copy");
+
+        box.addView(etLabel);
+        box.addView(etUser);
+        box.addView(etPass);
+        box.addView(btnGen);
+        box.addView(etNote);
+        box.addView(spTtl);
+        box.addView(swBurn);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Send Encrypted Secret (" + targets.size() + " device" + (targets.size() > 1 ? "s" : "") + ")")
+                .setView(box)
+                .setPositiveButton("Send", (d, w) -> {
+                    String label = etLabel.getText().toString().trim();
+                    String user = etUser.getText().toString().trim();
+                    String pass = etPass.getText().toString();
+                    String note = etNote.getText().toString().trim();
+                    int ttl = ttlValues[Math.max(0, spTtl.getSelectedItemPosition())];
+                    boolean burn = swBurn.isChecked();
+                    if (pass.isEmpty()) {
+                        Toast.makeText(this, "Enter a password to send", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    for (DiscoveryManager.Peer peer : targets) {
+                        bg.execute(() -> {
+                            try {
+                                TransferClient.sendSecret(service.getConfig(), peer,
+                                        label.isEmpty() ? "Shared Secret" : label, user, pass, note, ttl, burn);
+                                runOnUiThread(() -> Toast.makeText(this, "Sent encrypted secret to " + peer.name, Toast.LENGTH_SHORT).show());
+                            } catch (Exception e) {
+                                runOnUiThread(() -> Toast.makeText(this, "Secret send error (" + peer.name + "): " + e.getMessage(), Toast.LENGTH_LONG).show());
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void requestDeviceAuthForSecret(String secretId, String action) {
+        pendingAuthSecretId = secretId;
+        pendingAuthAction = action;
+        KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+        if (km != null && km.isDeviceSecure()) {
+            Intent intent = km.createConfirmDeviceCredentialIntent(
+                    "lanDrop — Unlock Secret",
+                    "copy".equals(action) ? "Verify your device PIN or biometrics to copy this password"
+                            : "Verify your device PIN or biometrics to reveal this password");
+            if (intent != null) {
+                startActivityForResult(intent, REQ_AUTH_SECRET);
+                return;
+            }
+        }
+        // Device has no screen lock configured — ask explicit confirmation
+        new AlertDialog.Builder(this)
+                .setTitle("No Device Lock Set")
+                .setMessage("Your device has no PIN/biometric lock configured. Continue to " + action + " this secret?")
+                .setPositiveButton("Continue", (d, w) -> performAuthorizedSecretAction())
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void performAuthorizedSecretAction() {
+        String id = pendingAuthSecretId;
+        String action = pendingAuthAction;
+        pendingAuthSecretId = null;
+        pendingAuthAction = null;
+        if (id == null || service == null || service.getSecretVault() == null) return;
+        try {
+            if ("copy".equals(action)) {
+                SecretVault.UnlockedSecret unlocked = service.getSecretVault().unlock(id, true);
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    ClipData clip = ClipData.newPlainText("lanDrop secret", unlocked.password);
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        PersistableBundle extras = new PersistableBundle();
+                        extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+                        clip.getDescription().setExtras(extras);
+                    }
+                    cm.setPrimaryClip(clip);
+                    lastCopiedSecret = unlocked.password;
+                    mainHandler.postDelayed(() -> {
+                        try {
+                            ClipData cur = cm.getPrimaryClip();
+                            if (cur != null && cur.getItemCount() > 0 && lastCopiedSecret != null
+                                    && lastCopiedSecret.equals(String.valueOf(cur.getItemAt(0).getText()))) {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                    cm.clearPrimaryClip();
+                                } else {
+                                    cm.setPrimaryClip(ClipData.newPlainText("", ""));
+                                }
+                                Toast.makeText(this, "Clipboard auto-cleared", Toast.LENGTH_SHORT).show();
+                            }
+                        } catch (Exception ignored) {}
+                        lastCopiedSecret = null;
+                    }, 30_000);
+                }
+                Toast.makeText(this, unlocked.burned
+                        ? "Copied (auto-clears in 30s) & burned secret!"
+                        : "Copied to clipboard — auto-clears in 30s", Toast.LENGTH_LONG).show();
+            } else {
+                SecretVault.UnlockedSecret unlocked = service.getSecretVault().unlock(id, false);
+                StringBuilder msg = new StringBuilder();
+                if (unlocked.username != null && !unlocked.username.isEmpty()) {
+                    msg.append("Username: ").append(unlocked.username).append("\n\n");
+                }
+                msg.append("Password:\n").append(unlocked.password);
+                if (unlocked.note != null && !unlocked.note.isEmpty()) {
+                    msg.append("\n\nNote: ").append(unlocked.note);
+                }
+                if (unlocked.meta.burnAfterRead) {
+                    msg.append("\n\n(One-time secret — burns when closed)");
+                }
+                AlertDialog dlg = new AlertDialog.Builder(this)
+                        .setTitle("🔓 " + unlocked.meta.label)
+                        .setMessage(msg.toString())
+                        .setPositiveButton("Hide", (d, w) -> {
+                            if (unlocked.meta.burnAfterRead && service != null && service.getSecretVault() != null) {
+                                service.getSecretVault().burn(id);
+                            }
+                        })
+                        .setOnDismissListener(d -> {
+                            if (unlocked.meta.burnAfterRead && service != null && service.getSecretVault() != null) {
+                                service.getSecretVault().burn(id);
+                            }
+                        })
+                        .create();
+                dlg.show();
+                mainHandler.postDelayed(() -> {
+                    if (dlg.isShowing()) dlg.dismiss();
+                }, 15_000);
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_AUTH_SECRET) {
+            if (resultCode == RESULT_OK) {
+                performAuthorizedSecretAction();
+            } else {
+                pendingAuthSecretId = null;
+                pendingAuthAction = null;
+                Toast.makeText(this, "Authentication cancelled", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
         if (resultCode != RESULT_OK || data == null) return;
 
         if (requestCode == REQ_PICK_FOLDER) {
@@ -790,6 +1011,83 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
                 poolFilesContainer.addView(row, rlp);
             }
         });
+    }
+
+    @Override
+    public void onSecretsUpdated(List<SecretVault.SecretMeta> secrets) {
+        runOnUiThread(() -> {
+            secretsContainer.removeAllViews();
+            if (secrets == null || secrets.isEmpty()) {
+                TextView empty = new TextView(this);
+                empty.setText("No active secrets in RAM. Received passwords auto-expire.");
+                empty.setTextColor(Color.parseColor("#64748B"));
+                empty.setTextSize(12);
+                empty.setPadding(0, dp(6), 0, 0);
+                secretsContainer.addView(empty);
+                return;
+            }
+            long now = System.currentTimeMillis();
+            for (SecretVault.SecretMeta s : secrets) {
+                long remSec = Math.max(0, (s.expiresAt - now) / 1000);
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(dp(10), dp(8), dp(10), dp(8));
+                GradientDrawable rbg = new GradientDrawable();
+                rbg.setColor(Color.parseColor("#0B0F17"));
+                rbg.setCornerRadius(dp(8));
+                row.setBackground(rbg);
+
+                TextView tvHead = new TextView(this);
+                tvHead.setText("🔒 " + s.label + "  ·  from " + s.fromName + "  (" + (remSec / 60) + "m " + (remSec % 60) + "s" + (s.burnAfterRead ? " · 🔥1-time" : "") + ")");
+                tvHead.setTextColor(Color.parseColor("#E2E8F0"));
+                tvHead.setTextSize(12);
+                tvHead.setTypeface(null, Typeface.BOLD);
+                row.addView(tvHead);
+
+                LinearLayout btnRow = new LinearLayout(this);
+                btnRow.setOrientation(LinearLayout.HORIZONTAL);
+                btnRow.setPadding(0, dp(6), 0, 0);
+
+                Button btnReveal = makeButton("👁 Reveal", "#1E293B");
+                btnReveal.setTextSize(11);
+                btnReveal.setPadding(dp(10), dp(6), dp(10), dp(6));
+                btnReveal.setOnClickListener(v -> requestDeviceAuthForSecret(s.secretId, "reveal"));
+
+                Button btnCopy = makeButton("Copy", "#2563EB");
+                btnCopy.setTextSize(11);
+                btnCopy.setPadding(dp(10), dp(6), dp(10), dp(6));
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                clp.leftMargin = dp(6);
+                btnCopy.setLayoutParams(clp);
+                btnCopy.setOnClickListener(v -> requestDeviceAuthForSecret(s.secretId, "copy"));
+
+                Button btnBurn = makeButton("Burn", "#7F1D1D");
+                btnBurn.setTextSize(11);
+                btnBurn.setPadding(dp(10), dp(6), dp(10), dp(6));
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                blp.leftMargin = dp(6);
+                btnBurn.setLayoutParams(blp);
+                btnBurn.setOnClickListener(v -> {
+                    if (service != null && service.getSecretVault() != null) {
+                        service.getSecretVault().burn(s.secretId);
+                    }
+                });
+
+                btnRow.addView(btnReveal);
+                btnRow.addView(btnCopy);
+                btnRow.addView(btnBurn);
+                row.addView(btnRow);
+
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.topMargin = dp(6);
+                secretsContainer.addView(row, lp);
+            }
+        });
+    }
+
+    @Override
+    public void onSecretReceived(SecretVault.SecretMeta meta) {
+        runOnUiThread(() -> Toast.makeText(this, "🔒 Received encrypted secret \"" + meta.label + "\" from " + meta.fromName, Toast.LENGTH_LONG).show());
     }
 
     @Override
