@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const https = require('https');
 const path = require('path');
+const { encryptSecretEnvelope } = require('./secrets');
 
 function formatFingerprint(fp256) {
   return fp256.replace(/:/g, '').toUpperCase().match(/.{1,4}/g).join(':');
@@ -328,6 +329,65 @@ class LanDropClient {
 
     if (onStatus) onStatus({ stage: 'completed', transferId, results });
     return { transferId, results, workingHost: activeHost };
+  }
+
+  async sendSecret({ peer, label, username, password, note, ttlSeconds = 300, burnAfterRead = false }) {
+    const cfg = this.configStore.getAll();
+    const trusted = this.configStore.getTrustedDevice(peer.deviceId);
+    if (!trusted || !trusted.outgoingToken) {
+      throw new Error('Peer is not paired yet. Pair with their 6-digit PIN first.');
+    }
+    if (!password || !String(password).length) {
+      throw new Error('Enter a password or secret to send.');
+    }
+
+    const secretId = crypto.randomUUID();
+    const clampedTtl = Math.max(30, Math.min(24 * 3600, Number(ttlSeconds) || 300));
+    const envelope = encryptSecretEnvelope({
+      sharedToken: trusted.outgoingToken,
+      secretId,
+      ttlSeconds: clampedTtl,
+      payload: {
+        label: String(label || 'Shared Secret').slice(0, 120),
+        username: String(username || ''),
+        password: String(password),
+        note: String(note || ''),
+      },
+    });
+
+    const authHeaders = {
+      Authorization: `Bearer ${trusted.outgoingToken}`,
+      'X-Device-Id': cfg.deviceId,
+    };
+
+    const candidates = getCandidateHosts(peer);
+    if (!candidates.length) throw new Error('No peer host address available.');
+    const bestHost = await resolveBestReachableHost(candidates, peer.port, trusted.fingerprint || null);
+    const orderedCandidates = [bestHost, ...candidates.filter((h) => h !== bestHost)];
+
+    let lastErr = null;
+    for (const candidateHost of orderedCandidates) {
+      try {
+        const res = await httpsJsonRequest({
+          host: candidateHost,
+          port: peer.port,
+          method: 'POST',
+          reqPath: '/api/secret/send',
+          headers: authHeaders,
+          expectedFingerprint: trusted.fingerprint || null,
+          timeoutMs: 6000,
+          body: {
+            ...envelope,
+            burnAfterRead: Boolean(burnAfterRead),
+          },
+        });
+        return { ...res.data, workingHost: candidateHost };
+      } catch (err) {
+        lastErr = err;
+        if (!isNetworkConnectError(err)) throw err;
+      }
+    }
+    throw lastErr || new Error('Could not reach peer on any known IP address');
   }
 
   _uploadSingleFile({ host, port, transferId, file, sha256, authHeaders, expectedFingerprint, peerName, onProgress }) {

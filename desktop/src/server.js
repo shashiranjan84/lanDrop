@@ -5,6 +5,7 @@ const EventEmitter = require('events');
 const fs = require('fs');
 const https = require('https');
 const path = require('path');
+const { decryptSecretEnvelope } = require('./secrets');
 
 const PIN_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const MAX_PIN_ATTEMPTS_PER_MIN = 5;
@@ -76,11 +77,12 @@ function timingSafeEqualStr(a, b) {
 }
 
 class LanDropServer extends EventEmitter {
-  constructor({ configStore, certInfo, poolManager = null }) {
+  constructor({ configStore, certInfo, poolManager = null, secretVault = null }) {
     super();
     this.configStore = configStore;
     this.certInfo = certInfo;
     this.poolManager = poolManager;
+    this.secretVault = secretVault;
     this.server = null;
     this.currentPin = null;
     this.pinExpiresAt = 0;
@@ -284,12 +286,63 @@ class LanDropServer extends EventEmitter {
         return this._handlePoolNotify(req, res);
       }
 
+      if (req.method === 'POST' && pathname === '/api/secret/send') {
+        return await this._handleSecretSend(req, res);
+      }
+
       return sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       if (!res.headersSent) {
         sendJson(res, 500, { error: err.message || 'Internal server error' });
       }
     }
+  }
+
+  async _handleSecretSend(req, res) {
+    const sender = this._authenticate(req);
+    if (!sender) return sendJson(res, 401, { error: 'Device not paired or invalid token' });
+    if (!this.secretVault) return sendJson(res, 503, { error: 'Secret vault unavailable' });
+
+    const body = await readJsonBody(req, 64 * 1024);
+    const { secretId, ttlSeconds, burnAfterRead, salt, iv, ciphertext, tag } = body || {};
+    if (!secretId || !salt || !iv || !ciphertext || !tag) {
+      return sendJson(res, 400, { error: 'Invalid encrypted secret payload' });
+    }
+
+    let payload;
+    try {
+      payload = decryptSecretEnvelope({
+        sharedToken: sender.incomingToken,
+        secretId: String(secretId),
+        ttlSeconds: Number(ttlSeconds) || 300,
+        salt,
+        iv,
+        ciphertext,
+        tag,
+      });
+    } catch {
+      return sendJson(res, 422, { error: 'AES-256-GCM decryption or authentication failed' });
+    }
+
+    if (!payload || typeof payload.password !== 'string' || !payload.password.length) {
+      return sendJson(res, 400, { error: 'Secret password cannot be empty' });
+    }
+
+    const meta = this.secretVault.storeIncoming({
+      secretId: String(secretId),
+      fromDeviceId: sender.deviceId,
+      fromName: sender.name,
+      ttlSeconds: Number(ttlSeconds) || 300,
+      burnAfterRead: Boolean(burnAfterRead),
+      payload,
+    });
+
+    this.emit('secret-received', meta);
+    return sendJson(res, 200, {
+      ok: true,
+      secretId: meta.secretId,
+      expiresAt: meta.expiresAt,
+    });
   }
 
   async _handlePoolManifest(req, res) {

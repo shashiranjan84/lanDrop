@@ -11,6 +11,10 @@ const state = {
   pendingIncoming: new Map(),
   transfers: new Map(), // key: `${direction}:${transferId}:${fileId}`
   pool: null,
+  secrets: [],
+  revealedSecrets: new Map(), // secretId -> { username, password, note, hideAt }
+  secretSelectedPeers: new Set(),
+  secretTtlSeconds: 300,
   activeTab: 'drop',
 };
 
@@ -515,12 +519,170 @@ function renderPool() {
   }
 }
 
+function formatCountdown(msRemaining) {
+  const sec = Math.max(0, Math.ceil(msRemaining / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function renderSecrets() {
+  const badge = $('secrets-tab-badge');
+  if (badge) {
+    badge.textContent = String(state.secrets.length);
+    badge.className = `tab-badge${state.secrets.length > 0 ? ' on' : ''}`;
+  }
+
+  // Target device pills for composing a secret
+  const peersWrap = $('secret-peers-list');
+  const pairedPeers = state.peers.filter((p) => p.trusted);
+  const liveIds = new Set(pairedPeers.map((p) => p.deviceId));
+  for (const id of Array.from(state.secretSelectedPeers)) {
+    if (!liveIds.has(id)) state.secretSelectedPeers.delete(id);
+  }
+  if (state.secretSelectedPeers.size === 0 && pairedPeers.length === 1) {
+    state.secretSelectedPeers.add(pairedPeers[0].deviceId);
+  }
+
+  if (!pairedPeers.length) {
+    peersWrap.innerHTML = '<div class="empty-sm">No paired devices online yet</div>';
+  } else {
+    peersWrap.innerHTML = '';
+    for (const peer of pairedPeers) {
+      const checked = state.secretSelectedPeers.has(peer.deviceId);
+      const pill = document.createElement('label');
+      pill.className = `secret-peer-pill${checked ? ' checked' : ''}`;
+      pill.innerHTML = `<input type="checkbox" ${checked ? 'checked' : ''} /> <span>${escapeHtml(peer.name)} (${escapeHtml(peer.platform)})</span>`;
+      pill.querySelector('input').addEventListener('change', (e) => {
+        if (e.target.checked) state.secretSelectedPeers.add(peer.deviceId);
+        else state.secretSelectedPeers.delete(peer.deviceId);
+        renderSecrets();
+      });
+      peersWrap.appendChild(pill);
+    }
+  }
+
+  // Received Secrets Vault list
+  const list = $('secrets-vault-list');
+  if (!state.secrets.length) {
+    list.innerHTML = '<div class="empty-sm">No active secrets in memory. Received passwords auto-expire and never touch disk.</div>';
+    return;
+  }
+
+  const now = Date.now();
+  list.innerHTML = '';
+  for (const s of state.secrets) {
+    const remaining = Math.max(0, s.expiresAt - now);
+    const revealed = state.revealedSecrets.get(s.secretId);
+    const isRevealed = Boolean(revealed && revealed.hideAt > now);
+    if (revealed && !isRevealed) {
+      state.revealedSecrets.delete(s.secretId);
+    }
+
+    const card = document.createElement('div');
+    card.className = 'secret-item-card';
+    card.innerHTML = `
+      <div class="secret-item-head">
+        <div>
+          <strong>${escapeHtml(s.label)}</strong>
+          <span class="peer-sub"> · from ${escapeHtml(s.fromName)}</span>
+        </div>
+        <div class="peer-badges">
+          ${s.burnAfterRead ? '<span class="pill burn">🔥 Burn after read</span>' : ''}
+          <span class="pill timer" data-expires="${s.expiresAt}">⏱ ${formatCountdown(remaining)}</span>
+        </div>
+      </div>
+      ${
+        isRevealed && revealed.username
+          ? `<div class="peer-sub">Username: <code class="mono-sm">${escapeHtml(revealed.username)}</code></div>`
+          : s.hasUsername
+            ? '<div class="peer-sub">Username: <code class="mono-sm">••••••••</code> (unlock to view)</div>'
+            : ''
+      }
+      <div class="secret-value-box">
+        <span class="secret-text">${isRevealed ? escapeHtml(revealed.password) : '••••••••••••••••'}</span>
+        <div class="secret-actions">
+          <button class="btn-secondary btn-sm btn-reveal">${isRevealed ? 'Hide' : '👁 Reveal'}</button>
+          <button class="btn-primary btn-sm btn-copy">Copy</button>
+          <button class="btn-danger btn-burn">Burn Now</button>
+        </div>
+      </div>
+      ${isRevealed && revealed.note ? `<div class="peer-sub">Note: ${escapeHtml(revealed.note)}</div>` : ''}
+    `;
+
+    card.querySelector('.btn-reveal').addEventListener('click', async () => {
+      if (isRevealed) {
+        state.revealedSecrets.delete(s.secretId);
+        if (s.burnAfterRead) {
+          state.secrets = await window.landrop.burnSecret(s.secretId);
+        }
+        renderSecrets();
+        return;
+      }
+      try {
+        const unlocked = await window.landrop.unlockSecret(s.secretId, 'reveal');
+        const hideMs = (unlocked.autoHideSeconds || 15) * 1000;
+        state.revealedSecrets.set(s.secretId, {
+          username: unlocked.username,
+          password: unlocked.password,
+          note: unlocked.note,
+          hideAt: Date.now() + hideMs,
+        });
+        renderSecrets();
+        showToast(
+          unlocked.burnAfterRead
+            ? 'Secret revealed — will auto-burn in 15s'
+            : 'Secret revealed — auto-hides in 15s'
+        );
+        setTimeout(() => {
+          if (state.revealedSecrets.has(s.secretId)) {
+            state.revealedSecrets.delete(s.secretId);
+            renderSecrets();
+          }
+        }, hideMs + 100);
+      } catch (err) {
+        const msg = String(err?.message || err).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '');
+        showToast(msg);
+      }
+    });
+
+    card.querySelector('.btn-copy').addEventListener('click', async () => {
+      try {
+        const res = await window.landrop.unlockSecret(s.secretId, 'copy');
+        if (res.secrets) state.secrets = res.secrets;
+        if (res.burned) state.revealedSecrets.delete(s.secretId);
+        renderSecrets();
+        $('clipboard-status').textContent = 'Clipboard auto-clears in 30s';
+        showToast(
+          res.burned
+            ? 'Copied to clipboard (clears in 30s) & burned secret!'
+            : 'Copied to clipboard — auto-clears in 30s'
+        );
+      } catch (err) {
+        const msg = String(err?.message || err).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '');
+        showToast(msg);
+      }
+    });
+
+    card.querySelector('.btn-burn').addEventListener('click', async () => {
+      state.revealedSecrets.delete(s.secretId);
+      state.secrets = await window.landrop.burnSecret(s.secretId);
+      renderSecrets();
+      showToast(`Burned "${s.label}" from memory`);
+    });
+
+    list.appendChild(card);
+  }
+}
+
 function setActiveTab(tab) {
   state.activeTab = tab;
   $('tab-panel-drop').classList.toggle('hidden', tab !== 'drop');
   $('tab-panel-pool').classList.toggle('hidden', tab !== 'pool');
+  $('tab-panel-secrets').classList.toggle('hidden', tab !== 'secrets');
   $('tab-btn-drop').classList.toggle('active', tab === 'drop');
   $('tab-btn-pool').classList.toggle('active', tab === 'pool');
+  $('tab-btn-secrets').classList.toggle('active', tab === 'secrets');
 }
 
 async function init() {
@@ -530,6 +692,7 @@ async function init() {
   state.peers = initial.peers;
   state.trustedDevices = initial.trustedDevices;
   state.pool = initial.pool;
+  state.secrets = initial.secrets || [];
 
   $('device-name').value = initial.config.deviceName;
   $('device-fingerprint').textContent = initial.fingerprint;
@@ -543,17 +706,58 @@ async function init() {
   renderTrusted();
   renderPeers();
   renderPool();
+  renderSecrets();
+
+  // Live 1-second expiry countdown ticker for active secrets
+  setInterval(() => {
+    if (!state.secrets.length) return;
+    const now = Date.now();
+    let needsFullRender = false;
+    document.querySelectorAll('#secrets-vault-list .pill.timer').forEach((el) => {
+      const exp = Number(el.dataset.expires || 0);
+      const rem = exp - now;
+      if (rem <= 0) needsFullRender = true;
+      else el.textContent = `⏱ ${formatCountdown(rem)}`;
+    });
+    if (needsFullRender) {
+      state.secrets = state.secrets.filter((s) => s.expiresAt > now);
+      renderSecrets();
+    }
+  }, 1000);
 
   // Event listeners from main process
   window.landrop.onEvent('peers-updated', (peers) => {
     state.peers = peers;
     renderPeers();
     renderPool();
+    renderSecrets();
   });
 
   window.landrop.onEvent('pool-updated', (poolState) => {
     state.pool = poolState;
     renderPool();
+  });
+
+  window.landrop.onEvent('secrets-updated', (list) => {
+    state.secrets = list || [];
+    const liveIds = new Set(state.secrets.map((s) => s.secretId));
+    for (const id of Array.from(state.revealedSecrets.keys())) {
+      if (!liveIds.has(id)) state.revealedSecrets.delete(id);
+    }
+    renderSecrets();
+  });
+
+  window.landrop.onEvent('secret-received', (meta) => {
+    showToast(`🔒 Received encrypted secret "${meta.label}" from ${meta.fromName}`);
+  });
+
+  window.landrop.onEvent('clipboard-cleared', () => {
+    $('clipboard-status').textContent = 'Clipboard cleared ✓';
+    setTimeout(() => {
+      if ($('clipboard-status').textContent === 'Clipboard cleared ✓') {
+        $('clipboard-status').textContent = '';
+      }
+    }, 3000);
   });
 
   window.landrop.onEvent('addresses-updated', (addresses) => {
@@ -776,6 +980,77 @@ async function init() {
   // Tab switcher & Pool Sync actions
   $('tab-btn-drop').addEventListener('click', () => setActiveTab('drop'));
   $('tab-btn-pool').addEventListener('click', () => setActiveTab('pool'));
+  $('tab-btn-secrets').addEventListener('click', () => setActiveTab('secrets'));
+
+  // Secret compose controls
+  $('btn-toggle-compose-eye').addEventListener('click', () => {
+    const inp = $('secret-password');
+    inp.type = inp.type === 'password' ? 'text' : 'password';
+  });
+
+  $('btn-gen-password').addEventListener('click', async () => {
+    const pw = await window.landrop.generatePassword(20);
+    const inp = $('secret-password');
+    inp.value = pw;
+    inp.type = 'text';
+  });
+
+  document.querySelectorAll('#expiry-chips .chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#expiry-chips .chip').forEach((c) => c.classList.remove('active'));
+      btn.classList.add('active');
+      state.secretTtlSeconds = Number(btn.dataset.ttl) || 300;
+    });
+  });
+
+  $('btn-send-secret').addEventListener('click', async () => {
+    const targets = state.peers.filter((p) => p.trusted && state.secretSelectedPeers.has(p.deviceId));
+    if (!targets.length) {
+      showToast('Select at least one paired target device');
+      return;
+    }
+    const label = $('secret-label').value.trim() || 'Shared Secret';
+    const username = $('secret-username').value.trim();
+    const password = $('secret-password').value;
+    const note = $('secret-note').value.trim();
+    const burnAfterRead = $('secret-burn-toggle').checked;
+    if (!password) {
+      showToast('Enter a password or click Generate');
+      return;
+    }
+
+    $('btn-send-secret').disabled = true;
+    try {
+      const results = await Promise.allSettled(
+        targets.map((peer) =>
+          window.landrop.sendSecret({
+            peer,
+            label,
+            username,
+            password,
+            note,
+            ttlSeconds: state.secretTtlSeconds,
+            burnAfterRead,
+          })
+        )
+      );
+      const okCount = results.filter((r) => r.status === 'fulfilled').length;
+      if (okCount > 0) {
+        // Clear compose password field immediately after sending!
+        $('secret-password').value = '';
+        $('secret-password').type = 'password';
+        $('secret-label').value = '';
+        $('secret-username').value = '';
+        $('secret-note').value = '';
+        showToast(`🔒 Encrypted secret sent to ${okCount}/${targets.length} device(s)`);
+      } else {
+        const msg = String(results[0].reason?.message || 'Failed').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '');
+        showToast(`Secret send failed: ${msg}`);
+      }
+    } finally {
+      $('btn-send-secret').disabled = false;
+    }
+  });
 
   $('toggle-pool-sync').addEventListener('change', async (e) => {
     const enabled = e.target.checked;

@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, shell, systemPreferences } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const { loadOrCreateCert } = require('./cert');
@@ -9,6 +9,8 @@ const { DiscoveryManager, getLocalNetworkAddresses } = require('./discovery');
 const { LanDropServer } = require('./server');
 const { LanDropClient } = require('./client');
 const { PoolSyncManager } = require('./pool');
+const { SecretVault, generateStrongPassword } = require('./secrets');
+const { verifySystemUser } = require('./os-auth');
 
 let mainWindow = null;
 let configStore = null;
@@ -17,6 +19,9 @@ let server = null;
 let discovery = null;
 let client = null;
 let poolManager = null;
+let secretVault = null;
+let clipboardClearTimer = null;
+let lastCopiedSecret = null;
 let activePort = 53317;
 let activeBindAddress = '0.0.0.0';
 
@@ -50,12 +55,16 @@ async function startServices() {
   });
 
   poolManager = new PoolSyncManager({ configStore, discovery });
+  secretVault = new SecretVault();
   server.poolManager = poolManager;
+  server.secretVault = secretVault;
 
   discovery.on('peers-updated', (peers) => sendToUI('peers-updated', peers));
   discovery.on('addresses-updated', (addresses) => sendToUI('addresses-updated', addresses));
   discovery.on('trusted-updated', (list) => sendToUI('trusted-updated', list));
   poolManager.on('pool-updated', (poolState) => sendToUI('pool-updated', poolState));
+  secretVault.on('vault-updated', (list) => sendToUI('secrets-updated', list));
+  server.on('secret-received', (meta) => sendToUI('secret-received', meta));
   server.on('pin-updated', (pinState) => sendToUI('pin-updated', pinState));
   server.on('trusted-updated', (list) => {
     discovery.refreshTrustFlags();
@@ -103,6 +112,7 @@ function registerIpc() {
       trustedDevices: configStore.listTrustedDevices(),
       savedPeers: configStore.getSavedPeers(),
       pool: poolManager.getUiState(),
+      secrets: secretVault.listMetadata(),
     };
   });
 
@@ -297,6 +307,78 @@ function registerIpc() {
     return true;
   });
 
+  ipcMain.handle('generate-password', (_event, length) => {
+    return generateStrongPassword(Number(length) || 20);
+  });
+
+  ipcMain.handle('send-secret', async (_event, { peer, label, username, password, note, ttlSeconds, burnAfterRead }) => {
+    const latestPeer = discovery.listPeers().find((p) => p.deviceId === peer.deviceId) || peer;
+    const res = await client.sendSecret({
+      peer: latestPeer,
+      label,
+      username,
+      password,
+      note,
+      ttlSeconds,
+      burnAfterRead,
+    });
+    if (res && res.workingHost) {
+      discovery.setPreferredHost(latestPeer.deviceId, res.workingHost);
+    }
+    return res;
+  });
+
+  ipcMain.handle('unlock-secret', async (_event, { secretId, action }) => {
+    const reason = action === 'copy' ? 'copy a shared password to clipboard' : 'reveal a shared password';
+    const auth = await verifySystemUser(reason, systemPreferences);
+    if (!auth.ok) {
+      throw new Error(auth.error || 'System authentication failed');
+    }
+
+    if (action === 'copy') {
+      const unlocked = secretVault.unlock(secretId, { consumeIfBurn: true });
+      clipboard.writeText(unlocked.password);
+      lastCopiedSecret = unlocked.password;
+      if (clipboardClearTimer) clearTimeout(clipboardClearTimer);
+      clipboardClearTimer = setTimeout(() => {
+        try {
+          if (lastCopiedSecret && clipboard.readText() === lastCopiedSecret) {
+            clipboard.clear();
+          }
+        } catch {}
+        lastCopiedSecret = null;
+        sendToUI('clipboard-cleared', { secretId });
+      }, 30_000);
+      return {
+        copied: true,
+        burned: unlocked.burned,
+        clearInSeconds: 30,
+        secrets: secretVault.listMetadata(),
+      };
+    }
+
+    // Reveal action: return decrypted fields; if burnAfterRead, burn after 15s (or when user hides)
+    const unlocked = secretVault.unlock(secretId, { consumeIfBurn: false });
+    if (unlocked.burnAfterRead) {
+      setTimeout(() => {
+        secretVault.burn(secretId, 'burned-after-view');
+      }, 15_000);
+    }
+    return {
+      secretId: unlocked.secretId,
+      username: unlocked.username,
+      password: unlocked.password,
+      note: unlocked.note,
+      burnAfterRead: unlocked.burnAfterRead,
+      autoHideSeconds: 15,
+    };
+  });
+
+  ipcMain.handle('burn-secret', (_event, secretId) => {
+    secretVault.burn(secretId, 'manual');
+    return secretVault.listMetadata();
+  });
+
   ipcMain.handle('refresh-discovery', async () => {
     discovery.broadcastPresence();
     await discovery.pollSavedPeers();
@@ -330,6 +412,13 @@ if (!gotSingleInstanceLock) {
 }
 
 app.on('window-all-closed', async () => {
+  if (clipboardClearTimer) clearTimeout(clipboardClearTimer);
+  try {
+    if (lastCopiedSecret && clipboard.readText() === lastCopiedSecret) {
+      clipboard.clear();
+    }
+  } catch {}
+  if (secretVault) secretVault.burnAll();
   if (poolManager) poolManager.stop();
   if (discovery) discovery.stop();
   if (server) await server.stop();
