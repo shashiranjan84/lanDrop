@@ -1,8 +1,8 @@
 # lanDrop — Encrypted Local Network & Tailscale VPN File Transfer
 
-Cross-platform encrypted file transfer & **Pool Folder Mesh Sync** for **macOS**, **Windows**, and **Android** over local LAN or VPNs like **Tailscale** — with zero cloud relays.
+Cross-platform encrypted file transfer & **Pool Folder Mesh Sync** for **macOS**, **Windows**, **Linux**, **Android**, and **iPhone/iPad** over local LAN or VPNs like **Tailscale** — with zero cloud relays.
 
-> **Downloads**: Grab the prebuilt **macOS (`.dmg`)**, **Windows (`.exe`)**, and **Android (`.apk`)** binaries from [Releases](https://github.com/shashiranjan84/lanDrop/releases/latest).
+> **Downloads**: Grab the prebuilt **macOS (`.dmg`)**, **Windows (`.exe`)**, **Linux (`.AppImage`)**, and **Android (`.apk`)** binaries from [Releases](https://github.com/shashiranjan84/lanDrop/releases/latest).
 
 ## Screenshots
 
@@ -61,6 +61,7 @@ node test/pool.test.js
 Package installers:
 - **macOS (`.dmg` / `.zip`)**: `npm run build:mac`
 - **Windows (`.exe` NSIS installer & portable)**: `npm run build:win`
+- **Linux (`.AppImage`)**: `npm run build:linux`
 
 ### 2. Android (`.apk`)
 ```bash
