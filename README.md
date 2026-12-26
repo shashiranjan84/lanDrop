@@ -1,37 +1,49 @@
 # lanDrop — Encrypted Local Network & Tailscale VPN File Transfer
 
-Cross-platform encrypted file transfer for **macOS**, **Windows**, and **Android** over local LAN or VPNs like **Tailscale**.
+Cross-platform encrypted file transfer & **Pool Folder Mesh Sync** for **macOS**, **Windows**, and **Android** over local LAN or VPNs like **Tailscale** — with zero cloud relays.
+
+> **Downloads**: Grab the prebuilt **macOS (`.dmg`)**, **Windows (`.exe`)**, and **Android (`.apk`)** binaries from [Releases](https://github.com/shashiranjan84/lanDrop/releases/latest).
+
+## Screenshots
+
+### Drop & Send (Multi-Device Parallel Transfers + Custom Drop Folder)
+![lanDrop Drop and Send](docs/screenshots/drop-and-send.png)
+
+### Pool Folder Mesh Sync (Auto-Sync Shared Folder Across Devices)
+![lanDrop Pool Folder Sync](docs/screenshots/pool-sync.png)
+
+---
 
 ## Features
-- **Send & Receive on all platforms**: macOS, Windows (Electron desktop app), and Android (native APK with foreground service).
-- **Custom Drop Folder**: Pick any destination folder on macOS, Windows, or Android (via Storage Access Framework) — all received files save straight there with automatic filename deduplication (`photo (1).jpg`).
-- **Auto-save or Confirm**: Auto-saves to your Drop Folder by default, with a toggle to require manual Accept/Decline before saving.
-- **Drag & Drop**:
-  - **Desktop**: Drag & drop single files, multiple files, or entire folders onto any device card or the main drop zone.
+- **Send & Receive on All Platforms**: macOS, Windows (Electron desktop app), and Android (native APK with foreground service).
+- **Multi-Device Parallel Send**: Check multiple paired devices (or click **Select All Paired**) to send files in parallel, or drop directly onto a single device card to target just that machine.
+- **Custom Drop Folder**: Pick any destination folder on macOS, Windows, or Android (via Storage Access Framework) — all received files save straight there with extension-preserving deduplication (`photo (1).jpg`), plus one-click **Show** and **Delete**.
+- **Pool Folder Mesh Sync**: Designate a shared **Pool Folder** on each device and toggle **Sync ON** — files and nested subfolders automatically sync across every synced device over TLS, with safe-delete `.pool-trash` on filesystem deletes, permanent mesh delete from the UI, and keep-both conflict copies (`file (conflict - peer).ext`).
+- **Bind Interface Control**: Bind strictly to **Tailscale (`100.x.y.z`)**, a specific **LAN** interface, or **All Interfaces**, with automatic Tailscale tailnet discovery and peer-to-peer announce.
+- **Drag & Drop + Share Sheet**:
+  - **Desktop**: Drag & drop single files, multiple files, or folders onto any device card, the main drop zone, or the Pool drop zone.
   - **Android**: Supports split-screen/tablet Drag & Drop, Android System Share Sheet (`Share -> lanDrop`), and multi-file picker.
 - **Encrypted in Transit**:
   - Every device generates its own RSA-2048 X.509 certificate and communicates exclusively over **HTTPS (TLS 1.2/1.3)**.
   - **6-digit Pairing PIN + Bidirectional Trust**: Pair once using the receiver's rotating 6-digit PIN; both devices exchange 256-bit bearer tokens and pin each other's TLS SHA-256 certificate fingerprints.
-  - **SHA-256 Integrity Verification** on every transferred file.
-- **LAN + Tailscale / VPN**:
-  - Automatic UDP broadcast discovery on local Wi-Fi/Ethernet (port `53318`).
-  - Automatic detection and display of **Tailscale (`100.x.y.z`)** IPs + persistent **Add Peer** by IP or MagicDNS hostname.
+  - **SHA-256 Integrity Verification** on every transferred and synced file.
 
 ---
 
-## Running & Building
+## Running & Building from Source
 
 ### 1. Desktop (macOS & Windows)
 ```bash
-cd landrop/desktop
+cd desktop
 npm install
 npm start
 ```
 
-Run automated TLS + pairing + encrypted transfer tests:
+Run automated TLS + pairing + multi-device + 3-device Pool Sync tests:
 ```bash
-cd landrop/desktop
-npm test
+cd desktop
+node test/transfer.test.js
+node test/pool.test.js
 ```
 
 Package installers:
@@ -40,18 +52,21 @@ Package installers:
 
 ### 2. Android (`.apk`)
 ```bash
-cd landrop/android
+cd android
 chmod +x build.sh
 ./build.sh
 ```
-The signed APK is output to `landrop/android/dist/lanDrop-v1.0.0.apk`.
+The signed APK is output to `android/dist/lanDrop-v1.0.0.apk`.
 
 ---
 
 ## Network Ports
 | Port | Protocol | Purpose |
 |------|----------|---------|
-| `53317` | TCP (HTTPS / TLS) | Pairing, transfer handshake, encrypted streaming uploads |
+| `53317` | TCP (HTTPS / TLS) | Pairing, transfer handshake, encrypted streaming uploads, Pool Sync |
 | `53318` | UDP (Broadcast) | Automatic local LAN device discovery |
 
-> **Windows Firewall tip**: On first launch on Windows, allow lanDrop on Private networks (and Tailscale interface) when prompted by Windows Defender Firewall.
+> **Windows Firewall tip**: On first launch on Windows, allow `lanDrop` on Private networks (and the Tailscale interface) when prompted by Windows Defender Firewall.
+
+## License
+[MIT](LICENSE)
