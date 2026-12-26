@@ -12,6 +12,9 @@ Cross-platform encrypted file transfer & **Pool Folder Mesh Sync** for **macOS**
 ### Pool Folder Mesh Sync (Auto-Sync Shared Folder Across Devices)
 ![lanDrop Pool Folder Sync](docs/screenshots/pool-sync.png)
 
+### Encrypted Password & Secret Sharing (RAM-Only + Native OS Auth)
+![lanDrop Encrypted Secrets Vault](docs/screenshots/secrets-vault.png)
+
 ---
 
 ## Features
@@ -74,7 +77,7 @@ cd android
 chmod +x build.sh
 ./build.sh
 ```
-The signed APK is output to `android/dist/lanDrop-v1.0.0.apk`.
+The signed APK is output to `android/dist/lanDrop-v2.0.0.apk`.
 
 ---
 
