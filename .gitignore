@@ -1,0 +1,18 @@
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Node / Electron
+desktop/node_modules/
+desktop/dist/
+
+# Android build outputs & local signing keys
+android/build/
+android/dist/
+*.keystore
+*.jks
+
+# Runtime / local test artifacts
+*.log
+.env
+.env.*

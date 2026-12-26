@@ -1,0 +1,831 @@
+'use strict';
+
+const state = {
+  config: null,
+  port: 53317,
+  peers: [],
+  trustedDevices: [],
+  selectedPeerIds: new Set(),
+  userTouchedSelection: false,
+  pairingPeer: null,
+  pendingIncoming: new Map(),
+  transfers: new Map(), // key: `${direction}:${transferId}:${fileId}`
+  pool: null,
+  activeTab: 'drop',
+};
+
+const $ = (id) => document.getElementById(id);
+
+function formatBytes(bytes) {
+  if (!bytes || bytes < 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+let toastTimer = null;
+function showToast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
+}
+
+function getSelectedPeers() {
+  return state.peers.filter((p) => state.selectedPeerIds.has(p.deviceId));
+}
+
+function renderBindSelect(addresses, selectedBind) {
+  const sel = $('bind-interface');
+  if (!sel) return;
+  const current = selectedBind || '0.0.0.0';
+  sel.innerHTML = '';
+
+  const allOpt = document.createElement('option');
+  allOpt.value = '0.0.0.0';
+  allOpt.textContent = 'All Interfaces (LAN + Tailscale)';
+  sel.appendChild(allOpt);
+
+  for (const a of addresses || []) {
+    const opt = document.createElement('option');
+    opt.value = a.address;
+    const tag = a.type === 'tailscale' ? 'Tailscale' : 'LAN';
+    opt.textContent = `${tag}: ${a.address} (${a.interface})`;
+    sel.appendChild(opt);
+  }
+
+  sel.value = current;
+  if (sel.value !== current) {
+    sel.value = '0.0.0.0';
+  }
+}
+
+function renderAddresses(addresses, port) {
+  const container = $('network-addresses');
+  if (!addresses || !addresses.length) {
+    container.innerHTML = '<div class="empty-sm">No active network interfaces</div>';
+    return;
+  }
+  container.innerHTML = addresses
+    .map(
+      (a) => `
+      <div class="addr-chip">
+        <span class="mono-sm">${a.address}:${port}</span>
+        <span class="addr-tag ${a.type}">${a.type === 'tailscale' ? 'Tailscale' : 'LAN'}</span>
+      </div>`
+    )
+    .join('');
+}
+
+function renderTrusted() {
+  $('trusted-count').textContent = String(state.trustedDevices.length);
+  const container = $('trusted-list');
+  if (!state.trustedDevices.length) {
+    container.innerHTML = '<div class="empty-sm">No paired devices yet</div>';
+    return;
+  }
+  container.innerHTML = '';
+  for (const d of state.trustedDevices) {
+    const row = document.createElement('div');
+    row.className = 'trusted-item';
+    row.innerHTML = `
+      <div class="trusted-meta">
+        <strong>${escapeHtml(d.name)}</strong>
+        <small>${escapeHtml(d.platform || 'Device')}</small>
+      </div>
+      <button class="btn-danger">Revoke</button>
+    `;
+    row.querySelector('button').addEventListener('click', async () => {
+      const res = await window.landrop.revokeDevice(d.deviceId);
+      state.trustedDevices = res.trustedDevices;
+      state.peers = res.peers;
+      renderTrusted();
+      renderPeers();
+      showToast(`Revoked trust for ${d.name}`);
+    });
+    container.appendChild(row);
+  }
+}
+
+function renderPeers() {
+  const grid = $('peers-grid');
+  if (!state.peers.length) {
+    grid.innerHTML = `
+      <div class="empty-state">
+        Scanning local network for lanDrop devices…<br />
+        <span>On Tailscale / VPN? Enter the peer's <code>100.x.y.z</code> IP above.</span>
+      </div>`;
+    updateDropZoneLabels();
+    return;
+  }
+
+  // Prune offline devices from selection
+  const liveIds = new Set(state.peers.map((p) => p.deviceId));
+  for (const id of Array.from(state.selectedPeerIds)) {
+    if (!liveIds.has(id)) state.selectedPeerIds.delete(id);
+  }
+  if (!state.userTouchedSelection && state.selectedPeerIds.size === 0) {
+    const firstPaired = state.peers.find((p) => p.trusted);
+    if (firstPaired) state.selectedPeerIds.add(firstPaired.deviceId);
+  }
+
+  grid.innerHTML = '';
+  for (const peer of state.peers) {
+    const isSelected = state.selectedPeerIds.has(peer.deviceId);
+    const card = document.createElement('div');
+    card.className = `peer-card${isSelected ? ' selected' : ''}`;
+    card.innerHTML = `
+      <div class="peer-top">
+        <div>
+          <div class="peer-name">${escapeHtml(peer.name)}</div>
+          <div class="peer-sub">${escapeHtml(peer.platform)} · ${escapeHtml(peer.host)}:${peer.port}</div>
+        </div>
+        ${peer.trusted ? '<div class="peer-check">✓</div>' : ''}
+      </div>
+      <div class="peer-badges">
+        <span class="pill ${peer.trusted ? 'paired' : 'unpaired'}">
+          ${peer.trusted ? '✓ Paired (TLS)' : 'Needs PIN'}
+        </span>
+        <span class="pill ${peer.source === 'tailscale' ? 'tailscale' : ''}">
+          ${peer.source === 'tailscale' ? 'Tailscale / VPN' : peer.source.toUpperCase()}
+        </span>
+      </div>
+      <div>
+        ${
+          peer.trusted
+            ? `<span class="hint" style="margin:0">${isSelected ? 'Selected for batch drop · click to deselect' : 'Click to select or drop files directly'}</span>`
+            : '<button class="btn-primary btn-sm pair-btn">Pair with PIN</button>'
+        }
+      </div>
+    `;
+
+    card.addEventListener('click', () => {
+      if (!peer.trusted) {
+        openPairModal(peer);
+        return;
+      }
+      state.userTouchedSelection = true;
+      if (state.selectedPeerIds.has(peer.deviceId)) {
+        state.selectedPeerIds.delete(peer.deviceId);
+      } else {
+        state.selectedPeerIds.add(peer.deviceId);
+      }
+      renderPeers();
+    });
+
+    const pairBtn = card.querySelector('.pair-btn');
+    if (pairBtn) {
+      pairBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openPairModal(peer);
+      });
+    }
+
+    // Dropping onto a specific peer card ALWAYS sends only to that device,
+    // even when multiple devices are checked for batch drops in the main drop zone.
+    card.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      card.classList.add('drag-over');
+    });
+    card.addEventListener('dragleave', () => card.classList.remove('drag-over'));
+    card.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      card.classList.remove('drag-over');
+      const paths = extractDroppedPaths(e.dataTransfer);
+      if (paths.length) {
+        await triggerSendMany([peer], paths);
+      }
+    });
+
+    grid.appendChild(card);
+  }
+  updateDropZoneLabels();
+}
+
+function updateDropZoneLabels() {
+  const selected = getSelectedPeers().filter((p) => p.trusted);
+  const allPaired = state.peers.filter((p) => p.trusted);
+  const selectAllBtn = $('btn-select-all');
+  if (selectAllBtn) {
+    selectAllBtn.textContent =
+      allPaired.length > 0 && selected.length === allPaired.length ? 'Clear Selection' : 'Select All Paired';
+  }
+
+  if (selected.length === 0) {
+    $('selected-peer-indicator').textContent = 'Select one or more devices';
+    $('drop-zone-title').textContent = 'Drag & Drop files or folders here';
+    $('drop-zone-subtitle').textContent = 'Click one or more paired devices above, or drop files directly onto any card.';
+  } else if (selected.length === 1) {
+    const p = selected[0];
+    $('selected-peer-indicator').textContent = `Target: ${p.name} (${p.host})`;
+    $('drop-zone-title').textContent = `Drop files here to send to ${p.name}`;
+    $('drop-zone-subtitle').textContent = 'Encrypted in transit via TLS · Saved straight to their Drop Folder.';
+  } else {
+    const names = selected.map((p) => p.name).join(', ');
+    $('selected-peer-indicator').textContent = `Targets (${selected.length}): ${names}`;
+    $('drop-zone-title').textContent = `Drop files here to send to ${selected.length} devices`;
+    $('drop-zone-subtitle').textContent = `Sending in parallel over TLS to: ${names}`;
+  }
+}
+
+function renderIncomingRequests() {
+  const container = $('incoming-requests');
+  container.innerHTML = '';
+  for (const req of state.pendingIncoming.values()) {
+    const totalSize = req.files.reduce((sum, f) => sum + (f.size || 0), 0);
+    const banner = document.createElement('div');
+    banner.className = 'incoming-banner';
+    banner.innerHTML = `
+      <div>
+        <strong>${escapeHtml(req.fromName)}</strong> wants to send
+        <strong>${req.files.length} file${req.files.length > 1 ? 's' : ''}</strong>
+        (${formatBytes(totalSize)})
+      </div>
+      <div class="incoming-actions">
+        <button class="btn-secondary btn-sm btn-decline">Decline</button>
+        <button class="btn-primary btn-sm btn-accept">Accept &amp; Save</button>
+      </div>
+    `;
+    banner.querySelector('.btn-accept').addEventListener('click', async () => {
+      await window.landrop.respondTransfer(req.transferId, true);
+      state.pendingIncoming.delete(req.transferId);
+      renderIncomingRequests();
+    });
+    banner.querySelector('.btn-decline').addEventListener('click', async () => {
+      await window.landrop.respondTransfer(req.transferId, false);
+      state.pendingIncoming.delete(req.transferId);
+      renderIncomingRequests();
+    });
+    container.appendChild(banner);
+  }
+}
+
+function renderTransfers() {
+  const list = $('transfers-list');
+  const entries = Array.from(state.transfers.entries()).reverse();
+  if (!entries.length) {
+    list.innerHTML = '<div class="empty-sm">No transfers yet. Drop a file to start!</div>';
+    return;
+  }
+
+  list.innerHTML = '';
+  for (const [key, item] of entries) {
+    const pct = item.totalBytes > 0 ? Math.min(100, Math.round((item.transferredBytes / item.totalBytes) * 100)) : item.done ? 100 : 0;
+    const row = document.createElement('div');
+    row.className = 'transfer-row';
+    const arrow = item.direction === 'send' ? `↑ To ${item.peerName}` : `↓ From ${item.peerName}`;
+    const statusHtml = item.error
+      ? `<span class="error-text">✗ ${escapeHtml(item.error)}</span>`
+      : `<span class="peer-sub">${formatBytes(item.transferredBytes)} / ${formatBytes(item.totalBytes)} (${pct}%)</span>`;
+    row.innerHTML = `
+      <div class="transfer-top">
+        <div>
+          <strong>${escapeHtml(item.fileName)}</strong>
+          <span class="peer-sub"> · ${escapeHtml(arrow)}</span>
+        </div>
+        <div>
+          ${statusHtml}
+          ${item.savedPath ? '<button class="btn-link reveal-btn">Show</button><button class="btn-link btn-link-danger delete-btn">Delete</button>' : ''}
+        </div>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill ${item.error ? 'failed' : item.done ? 'done' : ''}" style="width: ${item.error ? 100 : pct}%"></div>
+      </div>
+    `;
+    const revealBtn = row.querySelector('.reveal-btn');
+    if (revealBtn) {
+      revealBtn.addEventListener('click', () => window.landrop.revealFile(item.savedPath));
+    }
+    const deleteBtn = row.querySelector('.delete-btn');
+    if (deleteBtn) {
+      deleteBtn.addEventListener('click', async () => {
+        try {
+          await window.landrop.deleteFile(item.savedPath);
+          state.transfers.delete(key);
+          renderTransfers();
+          showToast(`Deleted "${item.fileName}"`);
+        } catch (err) {
+          const msg = String(err?.message || err).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '');
+          showToast(`Delete failed: ${msg}`);
+        }
+      });
+    }
+    list.appendChild(row);
+  }
+}
+
+function extractDroppedPaths(dataTransfer) {
+  const paths = [];
+  if (!dataTransfer || !dataTransfer.files) return paths;
+  for (const file of dataTransfer.files) {
+    const p = window.landrop.getPathForFile(file);
+    if (p) paths.push(p);
+  }
+  return paths;
+}
+
+async function triggerSendMany(peers, filePaths) {
+  if (!peers || peers.length === 0) {
+    showToast('Select at least one paired device first');
+    return;
+  }
+  const unpaired = peers.find((p) => !p.trusted);
+  if (unpaired && peers.length === 1) {
+    openPairModal(unpaired);
+    showToast(`Pair with ${unpaired.name} first`);
+    return;
+  }
+  const targets = peers.filter((p) => p.trusted);
+  if (!targets.length) {
+    showToast('Pair with the selected device(s) first');
+    return;
+  }
+
+  const label = targets.length === 1 ? targets[0].name : `${targets.length} devices`;
+  showToast(`Sending ${filePaths.length} item(s) to ${label}…`);
+
+  const results = await Promise.allSettled(
+    targets.map(async (peer) => {
+      try {
+        return await window.landrop.sendFiles(peer, filePaths);
+      } catch (err) {
+        const cleanMsg = String(err?.message || err || 'Unknown error').replace(
+          /^Error invoking remote method '[^']+':\s*(Error:\s*)?/i,
+          ''
+        );
+        state.transfers.set(`err:${peer.deviceId}:${Date.now()}`, {
+          direction: 'send',
+          fileName: `${filePaths.length} item(s)`,
+          peerName: peer.name,
+          transferredBytes: 0,
+          totalBytes: 0,
+          done: true,
+          error: cleanMsg,
+          savedPath: null,
+        });
+        renderTransfers();
+        throw new Error(`${peer.name}: ${cleanMsg}`);
+      }
+    })
+  );
+
+  const succeeded = results.filter((r) => r.status === 'fulfilled').length;
+  const failed = results.filter((r) => r.status === 'rejected');
+  if (failed.length === 0) {
+    showToast(`Sent to ${label}!`);
+  } else if (succeeded > 0) {
+    showToast(`Sent to ${succeeded}/${targets.length}. Failed — ${failed[0].reason.message}`);
+  } else {
+    showToast(`Send failed — ${failed[0].reason.message}`);
+  }
+}
+
+function openPairModal(peer) {
+  state.pairingPeer = peer;
+  $('pair-modal-name').textContent = peer.name;
+  $('pair-modal-fp').textContent = peer.fingerprint || 'Verified on connect';
+  $('pair-pin-input').value = '';
+  $('pair-error').classList.add('hidden');
+  $('pair-modal').classList.remove('hidden');
+  $('pair-pin-input').focus();
+}
+
+function closePairModal() {
+  state.pairingPeer = null;
+  $('pair-modal').classList.add('hidden');
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderPool() {
+  const pool = state.pool;
+  if (!pool) return;
+
+  const badge = $('pool-tab-badge');
+  if (badge) {
+    badge.textContent = pool.syncing ? 'SYNCING' : pool.enabled ? `ON · ${pool.files.length}` : 'OFF';
+    badge.className = `tab-badge${pool.enabled ? ' on' : ''}`;
+  }
+
+  $('toggle-pool-sync').checked = Boolean(pool.enabled);
+  $('pool-sync-label').textContent = pool.enabled ? '● Sync ON' : '○ Sync OFF';
+  $('pool-folder-path').textContent = pool.poolFolder || '—';
+  $('pool-folder-path').title = pool.poolFolder || '';
+  $('pool-stats-pill').textContent = `${pool.files.length} file${pool.files.length === 1 ? '' : 's'} · ${formatBytes(pool.totalBytes)}`;
+
+  // Pool Peers list (all paired peers with include/exclude checkboxes)
+  const peersEl = $('pool-peers-list');
+  const pairedPeers = state.peers.filter((p) => p.trusted);
+  const excluded = new Set(pool.excludedPeers || []);
+  const statusMap = new Map((pool.peerStatuses || []).map((s) => [s.deviceId, s]));
+
+  if (!pairedPeers.length) {
+    peersEl.innerHTML = '<div class="empty-sm">No paired devices online yet</div>';
+  } else {
+    peersEl.innerHTML = '';
+    for (const peer of pairedPeers) {
+      const st = statusMap.get(peer.deviceId);
+      const isIncluded = !excluded.has(peer.deviceId);
+      const statusText = !isIncluded
+        ? 'Excluded'
+        : !st
+          ? 'Waiting…'
+          : st.status === 'synced'
+            ? '● Up to date'
+            : st.status === 'syncing'
+              ? '↻ Syncing…'
+              : st.status === 'paused'
+                ? 'Peer Sync OFF'
+                : st.status === 'error'
+                  ? `Error: ${st.error || 'failed'}`
+                  : 'Offline';
+
+      const label = document.createElement('label');
+      label.className = 'pool-peer-chip';
+      label.innerHTML = `
+        <div>
+          <strong>${escapeHtml(peer.name)}</strong>
+          <div class="peer-sub">${escapeHtml(peer.platform)} · ${escapeHtml(statusText)}</div>
+        </div>
+        <input type="checkbox" ${isIncluded ? 'checked' : ''} />
+      `;
+      label.querySelector('input').addEventListener('change', async (e) => {
+        const nextExcluded = new Set(pool.excludedPeers || []);
+        if (e.target.checked) nextExcluded.delete(peer.deviceId);
+        else nextExcluded.add(peer.deviceId);
+        const res = await window.landrop.updateSettings({ poolExcludedPeers: Array.from(nextExcluded) });
+        if (res && res.pool) {
+          state.pool = res.pool;
+          renderPool();
+        }
+      });
+      peersEl.appendChild(label);
+    }
+  }
+
+  // Pool Files list
+  const filesEl = $('pool-files-list');
+  if (!pool.files.length) {
+    filesEl.innerHTML = '<div class="empty-sm">Pool folder is empty. Enable Sync and add files to share across your devices.</div>';
+  } else {
+    filesEl.innerHTML = '';
+    for (const f of pool.files) {
+      const row = document.createElement('div');
+      row.className = 'transfer-row';
+      row.innerHTML = `
+        <div class="transfer-top">
+          <div>
+            <strong>${escapeHtml(f.relPath)}</strong>
+            <span class="peer-sub"> · from ${escapeHtml(f.originName || 'local')}</span>
+          </div>
+          <div>
+            <span class="peer-sub">${formatBytes(f.size)}</span>
+            <button class="btn-link pool-show-btn">Show</button>
+            <button class="btn-link btn-link-danger pool-del-btn">Delete</button>
+          </div>
+        </div>
+      `;
+      row.querySelector('.pool-show-btn').addEventListener('click', () => {
+        window.landrop.poolRevealFile(f.relPath);
+      });
+      row.querySelector('.pool-del-btn').addEventListener('click', async () => {
+        if (!window.confirm(`Permanently delete "${f.relPath}" from this machine and all synced devices?`)) {
+          return;
+        }
+        const updated = await window.landrop.poolDeleteFile(f.relPath);
+        state.pool = updated;
+        renderPool();
+        showToast(`Permanently deleted "${f.relPath}" across synced devices`);
+      });
+      filesEl.appendChild(row);
+    }
+  }
+}
+
+function setActiveTab(tab) {
+  state.activeTab = tab;
+  $('tab-panel-drop').classList.toggle('hidden', tab !== 'drop');
+  $('tab-panel-pool').classList.toggle('hidden', tab !== 'pool');
+  $('tab-btn-drop').classList.toggle('active', tab === 'drop');
+  $('tab-btn-pool').classList.toggle('active', tab === 'pool');
+}
+
+async function init() {
+  const initial = await window.landrop.getState();
+  state.config = initial.config;
+  state.port = initial.port;
+  state.peers = initial.peers;
+  state.trustedDevices = initial.trustedDevices;
+  state.pool = initial.pool;
+
+  $('device-name').value = initial.config.deviceName;
+  $('device-fingerprint').textContent = initial.fingerprint;
+  $('drop-folder-path').textContent = initial.config.dropFolder;
+  $('drop-folder-path').title = initial.config.dropFolder;
+  $('toggle-auto-accept').checked = Boolean(initial.config.autoAccept);
+  $('pairing-pin').textContent = initial.pinState.pin;
+
+  renderBindSelect(initial.addresses, initial.bindAddress || initial.config.bindAddress || '0.0.0.0');
+  renderAddresses(initial.addresses, initial.port);
+  renderTrusted();
+  renderPeers();
+  renderPool();
+
+  // Event listeners from main process
+  window.landrop.onEvent('peers-updated', (peers) => {
+    state.peers = peers;
+    renderPeers();
+    renderPool();
+  });
+
+  window.landrop.onEvent('pool-updated', (poolState) => {
+    state.pool = poolState;
+    renderPool();
+  });
+
+  window.landrop.onEvent('addresses-updated', (addresses) => {
+    renderBindSelect(addresses, $('bind-interface').value);
+    renderAddresses(addresses, state.port);
+  });
+
+  window.landrop.onEvent('pin-updated', (pinState) => {
+    $('pairing-pin').textContent = pinState.pin;
+  });
+
+  window.landrop.onEvent('trusted-updated', (list) => {
+    state.trustedDevices = list;
+    renderTrusted();
+  });
+
+  window.landrop.onEvent('transfer-incoming', (t) => {
+    if (t.status === 'pending') {
+      state.pendingIncoming.set(t.transferId, t);
+      renderIncomingRequests();
+      showToast(`Incoming transfer from ${t.fromName}`);
+    }
+  });
+
+  window.landrop.onEvent('transfer-progress', (p) => {
+    const key = `recv:${p.transferId}:${p.fileId}`;
+    state.transfers.set(key, {
+      direction: 'receive',
+      fileName: p.fileName,
+      peerName: p.fromName,
+      transferredBytes: p.receivedBytes,
+      totalBytes: p.totalBytes,
+      done: Boolean(p.done),
+      savedPath: p.savedPath || null,
+    });
+    renderTransfers();
+  });
+
+  window.landrop.onEvent('transfer-completed', (t) => {
+    showToast(`Saved ${t.receivedFiles.length} file(s) from ${t.fromName} to Drop Folder`);
+  });
+
+  window.landrop.onEvent('send-progress', (p) => {
+    const key = `send:${p.transferId}:${p.fileId}`;
+    state.transfers.set(key, {
+      direction: 'send',
+      fileName: p.fileName,
+      peerName: p.toName,
+      transferredBytes: p.sentBytes,
+      totalBytes: p.totalBytes,
+      done: Boolean(p.done),
+      savedPath: null,
+    });
+    renderTransfers();
+  });
+
+  // UI actions
+  const saveDeviceName = async () => {
+    const name = $('device-name').value.trim();
+    if (!name) return;
+    await window.landrop.updateSettings({ deviceName: name });
+    showToast(`Renamed device to "${name}"`);
+  };
+  $('btn-save-name').addEventListener('click', saveDeviceName);
+  $('device-name').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') saveDeviceName();
+  });
+
+  $('bind-interface').addEventListener('change', async (e) => {
+    const bindAddress = e.target.value;
+    try {
+      const updated = await window.landrop.updateSettings({ bindAddress });
+      state.config = updated;
+      if (updated.addresses) {
+        renderBindSelect(updated.addresses, updated.activeBindAddress || bindAddress);
+        renderAddresses(updated.addresses, state.port);
+      }
+      if (updated.peers) {
+        state.peers = updated.peers;
+        renderPeers();
+      }
+      const active = updated.activeBindAddress || bindAddress;
+      showToast(
+        active === '0.0.0.0'
+          ? `Listening on all interfaces (:${state.port})`
+          : `Bound strictly to ${active}:${state.port}`
+      );
+    } catch (err) {
+      showToast(`Failed to bind interface: ${err.message}`);
+    }
+  });
+
+  $('btn-choose-folder').addEventListener('click', async () => {
+    const folder = await window.landrop.chooseDropFolder();
+    if (folder) {
+      $('drop-folder-path').textContent = folder;
+      $('drop-folder-path').title = folder;
+      showToast('Drop folder updated');
+    }
+  });
+
+  $('btn-open-folder').addEventListener('click', () => window.landrop.openDropFolder());
+
+  $('toggle-auto-accept').addEventListener('change', async (e) => {
+    await window.landrop.updateSettings({ autoAccept: e.target.checked });
+    showToast(e.target.checked ? 'Auto-save enabled' : 'Confirmation required before saving');
+  });
+
+  $('btn-regen-pin').addEventListener('click', async () => {
+    const pinState = await window.landrop.regeneratePin();
+    $('pairing-pin').textContent = pinState.pin;
+  });
+
+  $('btn-refresh').addEventListener('click', async () => {
+    const res = await window.landrop.refreshDiscovery();
+    state.peers = res.peers;
+    renderBindSelect(res.addresses, $('bind-interface').value);
+    renderAddresses(res.addresses, state.port);
+    renderPeers();
+    showToast('Network refreshed');
+  });
+
+  $('btn-add-peer').addEventListener('click', async () => {
+    const host = $('manual-host').value.trim();
+    const port = Number($('manual-port').value) || 53317;
+    if (!host) return;
+    $('btn-add-peer').disabled = true;
+    try {
+      const res = await window.landrop.addPeer(host, port, '');
+      state.peers = res.peers;
+      if (res.peer.trusted) state.selectedPeerIds.add(res.peer.deviceId);
+      $('manual-host').value = '';
+      renderPeers();
+      showToast(`Connected to ${res.peer.name} (${host})`);
+    } catch (err) {
+      showToast(`Could not reach ${host}:${port} — ${err.message}`);
+    } finally {
+      $('btn-add-peer').disabled = false;
+    }
+  });
+
+  $('btn-select-all').addEventListener('click', () => {
+    state.userTouchedSelection = true;
+    const allPaired = state.peers.filter((p) => p.trusted);
+    const allSelected = allPaired.length > 0 && allPaired.every((p) => state.selectedPeerIds.has(p.deviceId));
+    if (allSelected) {
+      state.selectedPeerIds.clear();
+    } else {
+      allPaired.forEach((p) => state.selectedPeerIds.add(p.deviceId));
+    }
+    renderPeers();
+  });
+
+  $('btn-pick-files').addEventListener('click', async () => {
+    const targets = getSelectedPeers().filter((p) => p.trusted);
+    if (!targets.length) {
+      showToast('Select at least one paired device first');
+      return;
+    }
+    const paths = await window.landrop.pickFilesToSend();
+    if (paths.length) await triggerSendMany(targets, paths);
+  });
+
+  // Main drag & drop zone
+  const dropZone = $('drop-zone');
+  dropZone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    dropZone.classList.add('drag-over');
+  });
+  dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag-over'));
+  dropZone.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    dropZone.classList.remove('drag-over');
+    const paths = extractDroppedPaths(e.dataTransfer);
+    if (paths.length) {
+      await triggerSendMany(getSelectedPeers(), paths);
+    }
+  });
+
+  // Prevent Electron from navigating if user drops outside drop zone
+  document.addEventListener('dragover', (e) => e.preventDefault());
+  document.addEventListener('drop', (e) => e.preventDefault());
+
+  // Pair modal
+  $('btn-pair-cancel').addEventListener('click', closePairModal);
+  $('btn-pair-submit').addEventListener('click', async () => {
+    if (!state.pairingPeer) return;
+    const pin = $('pair-pin-input').value.trim();
+    if (pin.length !== 6) {
+      $('pair-error').textContent = 'Enter the 6-digit PIN shown on the other device.';
+      $('pair-error').classList.remove('hidden');
+      return;
+    }
+    $('btn-pair-submit').disabled = true;
+    try {
+      const latestPeer = state.peers.find((p) => p.deviceId === state.pairingPeer.deviceId) || state.pairingPeer;
+      const res = await window.landrop.pairPeer(latestPeer, pin);
+      state.trustedDevices = res.trustedDevices;
+      state.peers = res.peers;
+      state.selectedPeerIds.add(latestPeer.deviceId);
+      renderTrusted();
+      renderPeers();
+      showToast(`Paired with ${latestPeer.name}!`);
+      closePairModal();
+    } catch (err) {
+      $('pair-error').textContent = String(err.message || err).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '');
+      $('pair-error').classList.remove('hidden');
+    } finally {
+      $('btn-pair-submit').disabled = false;
+    }
+  });
+
+  $('btn-clear-transfers').addEventListener('click', () => {
+    for (const [k, v] of state.transfers.entries()) {
+      if (v.done) state.transfers.delete(k);
+    }
+    renderTransfers();
+  });
+
+  // Tab switcher & Pool Sync actions
+  $('tab-btn-drop').addEventListener('click', () => setActiveTab('drop'));
+  $('tab-btn-pool').addEventListener('click', () => setActiveTab('pool'));
+
+  $('toggle-pool-sync').addEventListener('change', async (e) => {
+    const enabled = e.target.checked;
+    const res = await window.landrop.updateSettings({ poolSyncEnabled: enabled });
+    if (res && res.pool) state.pool = res.pool;
+    renderPool();
+    showToast(enabled ? 'Pool Sync enabled' : 'Pool Sync paused');
+  });
+
+  $('btn-choose-pool-folder').addEventListener('click', async () => {
+    const updated = await window.landrop.choosePoolFolder();
+    if (updated) {
+      state.pool = updated;
+      renderPool();
+      showToast('Pool folder updated');
+    }
+  });
+
+  $('btn-open-pool-folder').addEventListener('click', () => window.landrop.openPoolFolder());
+
+  $('btn-pool-sync-now').addEventListener('click', async () => {
+    const updated = await window.landrop.poolSyncNow();
+    state.pool = updated;
+    renderPool();
+    showToast('Pool sync complete');
+  });
+
+  $('btn-pool-add-files').addEventListener('click', async () => {
+    const updated = await window.landrop.poolAddFiles([]);
+    state.pool = updated;
+    renderPool();
+  });
+
+  const poolDropZone = $('pool-drop-zone');
+  poolDropZone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    poolDropZone.classList.add('drag-over');
+  });
+  poolDropZone.addEventListener('dragleave', () => poolDropZone.classList.remove('drag-over'));
+  poolDropZone.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    poolDropZone.classList.remove('drag-over');
+    const paths = extractDroppedPaths(e.dataTransfer);
+    if (paths.length) {
+      const updated = await window.landrop.poolAddFiles(paths);
+      state.pool = updated;
+      renderPool();
+      showToast(`Added ${paths.length} item(s) to Pool`);
+    }
+  });
+}
+
+init();

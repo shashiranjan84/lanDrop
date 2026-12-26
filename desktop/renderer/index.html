@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>lanDrop — Encrypted Local &amp; VPN File Transfer</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar: Device Identity, Drop Folder, Pairing PIN, Trusted Devices -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">lD</div>
+        <div>
+          <h1>lanDrop</h1>
+          <span class="badge-tls">TLS 1.3 Encrypted</span>
+        </div>
+      </div>
+
+      <!-- This Device -->
+      <section class="card">
+        <div class="card-header">
+          <h2>This Device</h2>
+          <button id="btn-refresh" class="btn-icon" title="Refresh network &amp; peers">↻</button>
+        </div>
+        <div class="field-row">
+          <input id="device-name" type="text" placeholder="Device name" />
+          <button id="btn-save-name" class="btn-secondary btn-sm">Save</button>
+        </div>
+        <div class="bind-box">
+          <label for="bind-interface" class="label">Bind Interface</label>
+          <select id="bind-interface"></select>
+        </div>
+        <div id="network-addresses" class="address-list"></div>
+        <div class="fingerprint-box">
+          <span class="label">TLS Fingerprint</span>
+          <code id="device-fingerprint" class="mono-sm">Loading...</code>
+        </div>
+      </section>
+
+      <!-- Drop Folder -->
+      <section class="card">
+        <div class="card-header">
+          <h2>Drop Folder</h2>
+          <button id="btn-open-folder" class="btn-link">Open</button>
+        </div>
+        <p class="hint">All received files are saved here automatically.</p>
+        <div id="drop-folder-path" class="path-box" title="">—</div>
+        <button id="btn-choose-folder" class="btn-secondary btn-full">Change Drop Folder</button>
+        <label class="toggle-row">
+          <input id="toggle-auto-accept" type="checkbox" checked />
+          <span>Auto-save incoming files</span>
+        </label>
+      </section>
+
+      <!-- Pairing PIN -->
+      <section class="card pin-card">
+        <div class="card-header">
+          <h2>Pairing PIN</h2>
+          <button id="btn-regen-pin" class="btn-link">New PIN</button>
+        </div>
+        <p class="hint">Enter this on another device to pair once over TLS.</p>
+        <div id="pairing-pin" class="pin-display">------</div>
+      </section>
+
+      <!-- Trusted Devices -->
+      <section class="card trusted-card">
+        <div class="card-header">
+          <h2>Trusted Devices</h2>
+          <span id="trusted-count" class="pill">0</span>
+        </div>
+        <div id="trusted-list" class="trusted-list">
+          <div class="empty-sm">No paired devices yet</div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Area: Mode Switcher, Drop & Send, Pool Sync -->
+    <main class="main-panel">
+      <!-- Top Bar: Mode Tabs + Add Tailscale / Manual Peer -->
+      <header class="topbar">
+        <div class="mode-tabs">
+          <button id="tab-btn-drop" class="mode-tab active">Drop &amp; Send</button>
+          <button id="tab-btn-pool" class="mode-tab">Pool Sync <span id="pool-tab-badge" class="tab-badge">OFF</span></button>
+        </div>
+        <div class="add-peer-form">
+          <input id="manual-host" type="text" placeholder="Tailscale IP or LAN IP (e.g. 100.64.x.y or 192.168.1.50)" />
+          <input id="manual-port" type="number" value="53317" class="port-input" title="Port" />
+          <button id="btn-add-peer" class="btn-primary">+ Add Peer</button>
+        </div>
+      </header>
+
+      <!-- TAB 1: DROP & SEND -->
+      <div id="tab-panel-drop" class="tab-panel">
+
+      <!-- Incoming Approval Banner (only shown when Auto-save is OFF) -->
+      <div id="incoming-requests" class="incoming-requests"></div>
+
+      <!-- Peers Grid -->
+      <section class="section">
+        <div class="section-header">
+          <h2>Available Devices <span class="sub">(LAN &amp; Tailscale VPN)</span></h2>
+          <div class="section-actions">
+            <span id="selected-peer-indicator" class="selected-pill">Select one or more devices</span>
+            <button id="btn-select-all" class="btn-link">Select All Paired</button>
+          </div>
+        </div>
+        <div id="peers-grid" class="peers-grid">
+          <div class="empty-state">
+            Scanning local network for lanDrop devices…<br />
+            <span>On Tailscale / VPN? Enter the peer's <code>100.x.y.z</code> IP above.</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Drag & Drop Zone -->
+      <section id="drop-zone" class="drop-zone">
+        <div class="drop-zone-inner">
+          <div class="drop-icon">⬇</div>
+          <h3 id="drop-zone-title">Drag &amp; Drop files or folders here</h3>
+          <p id="drop-zone-subtitle">Select a paired device above, or drop files directly onto any device card.</p>
+          <button id="btn-pick-files" class="btn-primary">Choose Files to Send</button>
+        </div>
+      </section>
+
+      <!-- Live Transfers & History -->
+      <section class="section transfers-section">
+        <div class="section-header">
+          <h2>Transfers</h2>
+          <button id="btn-clear-transfers" class="btn-link">Clear Completed</button>
+        </div>
+        <div id="transfers-list" class="transfers-list">
+          <div class="empty-sm">No transfers yet. Drop a file to start!</div>
+        </div>
+      </section>
+      </div> <!-- end tab-panel-drop -->
+
+      <!-- TAB 2: POOL FOLDER SYNC -->
+      <div id="tab-panel-pool" class="tab-panel hidden">
+        <section class="card pool-config-card">
+          <div class="pool-config-top">
+            <div>
+              <h2 style="margin:0 0 4px">Pool Folder Mesh Sync</h2>
+              <p class="hint" style="margin:0">
+                Files added to this folder auto-sync across every paired device with Pool Sync enabled.
+                Deletes safely move to <code>.pool-trash</code>; conflicts keep both copies.
+              </p>
+            </div>
+            <label class="pool-switch">
+              <input id="toggle-pool-sync" type="checkbox" />
+              <span id="pool-sync-label">Sync OFF</span>
+            </label>
+          </div>
+
+          <div class="pool-folder-row">
+            <div id="pool-folder-path" class="path-box" style="margin:0; flex:1">—</div>
+            <button id="btn-choose-pool-folder" class="btn-secondary btn-sm">Change Folder</button>
+            <button id="btn-open-pool-folder" class="btn-secondary btn-sm">Open</button>
+            <button id="btn-pool-sync-now" class="btn-primary btn-sm">↻ Sync Now</button>
+          </div>
+        </section>
+
+        <!-- Pool Peers -->
+        <section class="section">
+          <div class="section-header">
+            <h2>Synced Peers <span class="sub">(check paired devices to include in mesh)</span></h2>
+            <span id="pool-stats-pill" class="selected-pill">0 files · 0 B</span>
+          </div>
+          <div id="pool-peers-list" class="pool-peers-grid">
+            <div class="empty-sm">No paired devices online yet</div>
+          </div>
+        </section>
+
+        <!-- Pool Drop Zone + Files Table -->
+        <section id="pool-drop-zone" class="drop-zone pool-drop-zone">
+          <div class="drop-zone-inner">
+            <h3 style="margin:0 0 4px">Drop files or folders to add to Pool</h3>
+            <p style="margin:0 0 10px">Or edit directly inside your Pool Folder — changes sync automatically over TLS.</p>
+            <button id="btn-pool-add-files" class="btn-primary btn-sm">+ Add Files to Pool</button>
+          </div>
+        </section>
+
+        <section class="section">
+          <div class="section-header">
+            <h2>Pool Files</h2>
+          </div>
+          <div id="pool-files-list" class="transfers-list">
+            <div class="empty-sm">Pool folder is empty. Enable Sync and add files to share across your devices.</div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Pair Modal -->
+  <div id="pair-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-dialog">
+      <h3>Pair with <span id="pair-modal-name">Device</span></h3>
+      <p class="hint">
+        Verify TLS fingerprint on the other device:<br />
+        <code id="pair-modal-fp" class="mono-sm"></code>
+      </p>
+      <input id="pair-pin-input" type="text" maxlength="6" placeholder="Enter 6-digit PIN" class="pin-input" />
+      <div id="pair-error" class="error-text hidden"></div>
+      <div class="modal-actions">
+        <button id="btn-pair-cancel" class="btn-secondary">Cancel</button>
+        <button id="btn-pair-submit" class="btn-primary">Pair Device</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
