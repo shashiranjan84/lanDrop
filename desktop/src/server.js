@@ -194,11 +194,18 @@ class LanDropServer extends EventEmitter {
     return true;
   }
 
-  _authenticate(req) {
+  _authenticate(req, urlObj = null) {
+    let token = '';
+    let deviceId = req.headers['x-device-id'] || '';
     const authHeader = req.headers['authorization'] || '';
-    const deviceId = req.headers['x-device-id'] || '';
-    if (!authHeader.startsWith('Bearer ') || !deviceId) return null;
-    const token = authHeader.slice(7).trim();
+    if (authHeader.startsWith('Bearer ')) {
+      token = authHeader.slice(7).trim();
+    } else if (urlObj) {
+      // Allow query-param auth for direct browser/iOS Safari file downloads
+      token = (urlObj.searchParams.get('token') || '').trim();
+      if (!deviceId) deviceId = (urlObj.searchParams.get('deviceId') || '').trim();
+    }
+    if (!token || !deviceId) return null;
     const trusted = this.configStore.getTrustedDevice(deviceId);
     if (!trusted || !trusted.incomingToken) return null;
     if (!timingSafeEqualStr(token, trusted.incomingToken)) return null;
@@ -209,6 +216,19 @@ class LanDropServer extends EventEmitter {
     try {
       const url = new URL(req.url, 'https://localhost');
       const pathname = url.pathname;
+
+      if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+        const portalPath = path.join(__dirname, 'web-portal.html');
+        if (fs.existsSync(portalPath)) {
+          const html = fs.readFileSync(portalPath);
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Length': html.length,
+            'Cache-Control': 'no-store',
+          });
+          return res.end(html);
+        }
+      }
 
       if (req.method === 'GET' && pathname === '/api/info') {
         const cfg = this.configStore.getAll();
@@ -253,7 +273,11 @@ class LanDropServer extends EventEmitter {
       }
 
       if (req.method === 'GET' && pathname === '/api/pool/file') {
-        return this._handlePoolFile(req, res, url.searchParams.get('path') || '');
+        return this._handlePoolFile(req, res, url.searchParams.get('path') || '', url);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/pool/upload') {
+        return await this._handlePoolUpload(req, res, url.searchParams.get('path') || '');
       }
 
       if (req.method === 'POST' && pathname === '/api/pool/notify') {
@@ -283,8 +307,8 @@ class LanDropServer extends EventEmitter {
     return sendJson(res, 200, this.poolManager.getManifestPayload());
   }
 
-  _handlePoolFile(req, res, relPath) {
-    const sender = this._authenticate(req);
+  _handlePoolFile(req, res, relPath, urlObj = null) {
+    const sender = this._authenticate(req, urlObj);
     if (!sender) return sendJson(res, 401, { error: 'Unauthorized' });
     if (!this.poolManager) return sendJson(res, 404, { error: 'Pool disabled' });
     const cfg = this.configStore.getAll();
@@ -295,18 +319,63 @@ class LanDropServer extends EventEmitter {
     const info = this.poolManager.getFileStreamInfo(relPath);
     if (!info) return sendJson(res, 404, { error: 'Pool file not found' });
 
-    res.writeHead(200, {
+    const headers = {
       'Content-Type': 'application/octet-stream',
       'Content-Length': info.size,
       'X-File-Sha256': info.sha256 || '',
       'Cache-Control': 'no-store',
-    });
+    };
+    if (urlObj && urlObj.searchParams.get('download') === '1') {
+      const dlName = path.basename(info.relPath).replace(/"/g, '_');
+      headers['Content-Disposition'] = `attachment; filename="${dlName}"`;
+    }
+    res.writeHead(200, headers);
     const rs = fs.createReadStream(info.fullPath);
     rs.on('error', () => {
       if (!res.headersSent) sendJson(res, 500, { error: 'Read failed' });
       else res.destroy();
     });
     rs.pipe(res);
+  }
+
+  async _handlePoolUpload(req, res, rawRelPath) {
+    const sender = this._authenticate(req);
+    if (!sender) return sendJson(res, 401, { error: 'Unauthorized' });
+    if (!this.poolManager) return sendJson(res, 404, { error: 'Pool disabled' });
+    const cfg = this.configStore.getAll();
+    if (!cfg.poolSyncEnabled || !cfg.poolFolder) {
+      return sendJson(res, 403, { error: 'Pool Sync is disabled on this host' });
+    }
+    const safeName = sanitizeFilename(rawRelPath || 'upload.bin');
+    fs.mkdirSync(cfg.poolFolder, { recursive: true });
+    const tmpPath = path.join(cfg.poolFolder, `.landrop-tmp-web-${Date.now()}`);
+    const destPath = getUniqueDestPath(cfg.poolFolder, safeName);
+    const ws = fs.createWriteStream(tmpPath);
+
+    return new Promise((resolve) => {
+      const cleanup = () => {
+        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+      };
+      req.pipe(ws);
+      req.on('aborted', () => { ws.destroy(); cleanup(); resolve(); });
+      ws.on('error', (err) => {
+        cleanup();
+        if (!res.headersSent) sendJson(res, 500, { error: err.message });
+        resolve();
+      });
+      ws.on('finish', async () => {
+        try {
+          fs.renameSync(tmpPath, destPath);
+          await this.poolManager.scanLocal();
+          this.poolManager.syncNow({ notifyPeers: true }).catch(() => {});
+          sendJson(res, 200, { ok: true, savedName: path.basename(destPath) });
+        } catch (err) {
+          cleanup();
+          sendJson(res, 500, { error: err.message });
+        }
+        resolve();
+      });
+    });
   }
 
   _handlePoolNotify(req, res) {
