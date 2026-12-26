@@ -1,6 +1,6 @@
-# lanDrop — Encrypted Local Network & Tailscale VPN File Transfer
+# lanDrop — Encrypted File Transfer, Pool Sync & Secret Sharing over LAN / VPN
 
-Cross-platform encrypted file transfer & **Pool Folder Mesh Sync** for **macOS**, **Windows**, **Linux**, **Android**, and **iPhone/iPad** over local LAN or VPNs like **Tailscale** — with zero cloud relays.
+Cross-platform encrypted **file transfer**, **Pool Folder mesh sync**, and **self-expiring secret / password sharing** for **macOS**, **Windows**, **Linux**, **Android**, and **iPhone/iPad** over local LAN or VPNs like **Tailscale** — with zero cloud relays.
 
 > **Downloads**: Grab the prebuilt **macOS (`.dmg`)**, **Windows (`.exe`)**, **Linux (`.AppImage`)**, and **Android (`.apk`)** binaries from [Releases](https://github.com/shashiranjan84/lanDrop/releases/latest).
 
