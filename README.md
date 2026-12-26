@@ -15,7 +15,7 @@ Cross-platform encrypted file transfer & **Pool Folder Mesh Sync** for **macOS**
 ---
 
 ## Features
-- **Send & Receive on All Platforms**: macOS, Windows (Electron desktop app), and Android (native APK with foreground service).
+- **Send & Receive on All Platforms**: macOS, Windows (Electron desktop app), Android (native APK with foreground service), and **iPhone / iPad / Any Browser** via the built-in HTTPS **Web Portal** (`https://<mac-or-windows-ip>:53317`, unlocked with the 6-digit PIN — zero sideloading required!).
 - **Multi-Device Parallel Send**: Check multiple paired devices (or click **Select All Paired**) to send files in parallel, or drop directly onto a single device card to target just that machine.
 - **Custom Drop Folder**: Pick any destination folder on macOS, Windows, or Android (via Storage Access Framework) — all received files save straight there with extension-preserving deduplication (`photo (1).jpg`), plus one-click **Show** and **Delete**.
 - **Pool Folder Mesh Sync**: Designate a shared **Pool Folder** on each device and toggle **Sync ON** — files and nested subfolders automatically sync across every synced device over TLS, with safe-delete `.pool-trash` on filesystem deletes, permanent mesh delete from the UI, and keep-both conflict copies (`file (conflict - peer).ext`).
