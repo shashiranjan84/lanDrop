@@ -271,7 +271,11 @@ class LanDropServer extends EventEmitter {
       }
 
       if (req.method === 'GET' && pathname === '/api/pool/manifest') {
-        return await this._handlePoolManifest(req, res);
+        return await this._handlePoolManifest(req, res, url);
+      }
+
+      if (req.method === 'GET' && pathname === '/api/pool/chunks') {
+        return await this._handlePoolChunks(req, res, url.searchParams.get('path') || '');
       }
 
       if (req.method === 'GET' && pathname === '/api/pool/file') {
@@ -345,7 +349,7 @@ class LanDropServer extends EventEmitter {
     });
   }
 
-  async _handlePoolManifest(req, res) {
+  async _handlePoolManifest(req, res, urlObj = null) {
     const sender = this._authenticate(req);
     if (!sender) return sendJson(res, 401, { error: 'Unauthorized' });
     if (!this.poolManager) {
@@ -357,7 +361,23 @@ class LanDropServer extends EventEmitter {
       return sendJson(res, 200, { enabled: false, deviceId: cfg.deviceId, deviceName: cfg.deviceName, files: [] });
     }
     await this.poolManager.scanLocal();
-    return sendJson(res, 200, this.poolManager.getManifestPayload());
+    const sinceRev = urlObj ? Number(urlObj.searchParams.get('sinceRev') || 0) : 0;
+    const sessionId = urlObj ? String(urlObj.searchParams.get('sessionId') || '') : '';
+    return sendJson(res, 200, this.poolManager.getManifestPayload({ sinceRev, sessionId }));
+  }
+
+  async _handlePoolChunks(req, res, relPath) {
+    const sender = this._authenticate(req);
+    if (!sender) return sendJson(res, 401, { error: 'Unauthorized' });
+    if (!this.poolManager) return sendJson(res, 404, { error: 'Pool disabled' });
+    const cfg = this.configStore.getAll();
+    const excluded = Array.isArray(cfg.poolExcludedPeers) ? cfg.poolExcludedPeers : [];
+    if (!cfg.poolSyncEnabled || excluded.includes(sender.deviceId)) {
+      return sendJson(res, 403, { error: 'Pool sync disabled for this peer' });
+    }
+    const payload = await this.poolManager.getFileChunksPayload(relPath);
+    if (!payload) return sendJson(res, 404, { error: 'Pool file not found' });
+    return sendJson(res, 200, payload);
   }
 
   _handlePoolFile(req, res, relPath, urlObj = null) {
@@ -372,8 +392,36 @@ class LanDropServer extends EventEmitter {
     const info = this.poolManager.getFileStreamInfo(relPath);
     if (!info) return sendJson(res, 404, { error: 'Pool file not found' });
 
+    const rangeHeader = String(req.headers.range || '').trim();
+    const rangeMatch = rangeHeader.match(/^bytes=(\d+)-(\d*)$/i);
+    if (rangeMatch && info.size > 0) {
+      const start = Number(rangeMatch[1]);
+      const end = rangeMatch[2] !== '' ? Math.min(Number(rangeMatch[2]), info.size - 1) : info.size - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= info.size) {
+        res.writeHead(416, { 'Content-Range': `bytes */${info.size}` });
+        return res.end();
+      }
+      const chunkLength = end - start + 1;
+      res.writeHead(206, {
+        'Content-Type': 'application/octet-stream',
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes ${start}-${end}/${info.size}`,
+        'Content-Length': chunkLength,
+        'X-File-Sha256': info.sha256 || '',
+        'Cache-Control': 'no-store',
+      });
+      const rs = fs.createReadStream(info.fullPath, { start, end });
+      rs.on('error', () => {
+        if (!res.headersSent) sendJson(res, 500, { error: 'Read failed' });
+        else res.destroy();
+      });
+      rs.pipe(res);
+      return;
+    }
+
     const headers = {
       'Content-Type': 'application/octet-stream',
+      'Accept-Ranges': 'bytes',
       'Content-Length': info.size,
       'X-File-Sha256': info.sha256 || '',
       'Cache-Control': 'no-store',

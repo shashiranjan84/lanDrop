@@ -226,6 +226,9 @@ function registerIpc() {
       await discovery.pollSavedPeers();
     } else {
       discovery.broadcastPresence();
+      if (patch.deviceName !== undefined) {
+        discovery.pollSavedPeers().catch(() => {});
+      }
     }
     if (patch.poolSyncEnabled !== undefined || patch.poolFolder !== undefined || patch.poolExcludedPeers !== undefined) {
       poolManager.onConfigChanged();

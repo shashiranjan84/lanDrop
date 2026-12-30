@@ -167,8 +167,8 @@
             <div>
               <h2 style="margin:0 0 4px">Pool Folder Mesh Sync</h2>
               <p class="hint" style="margin:0">
-                Files added to this folder auto-sync across every paired device with Pool Sync enabled.
-                Deletes safely move to <code>.pool-trash</code>; conflicts keep both copies.
+                Files auto-sync across every paired device with FastCDC delta sync &amp; automatic resume.
+                Deletes safely move to <code>.pool-trash</code>; optional <code>.landropignore</code> skips files.
               </p>
             </div>
             <label class="pool-switch">
@@ -195,6 +195,9 @@
             <div class="empty-sm">No paired devices online yet</div>
           </div>
         </section>
+
+        <!-- Live Pool Delta/Resume Transfer Progress -->
+        <div id="pool-active-transfer" class="transfer-row hidden"></div>
 
         <!-- Pool Drop Zone + Files Table -->
         <section id="pool-drop-zone" class="drop-zone pool-drop-zone">

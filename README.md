@@ -29,7 +29,11 @@ Cross-platform encrypted **file transfer**, **Pool Folder mesh sync**, **self-ex
 - **macOS Always-On Background Mode (`v2.1.0`)**: Closing the `lanDrop` window with the red **×** button keeps the TLS server (`:53317`), discovery, Pool Sync, and Finder Quick Action active in the Dock (quit with **⌘Q** to stop). Automatically rebinds and re-announces after waking from sleep or VPN reconnects.
 - **Multi-Device Parallel Send**: Check multiple paired devices (or click **Select All Paired**) to send files in parallel, or drop directly onto a single device card to target just that machine.
 - **Custom Drop Folder**: Pick any destination folder on macOS, Windows, Linux, or Android (via Storage Access Framework) — all received files save straight there with extension-preserving deduplication (`photo (1).jpg`), plus one-click **Show** and **Delete**.
-- **Pool Folder Mesh Sync**: Designate a shared **Pool Folder** on each device and toggle **Sync ON** — files and nested subfolders automatically sync across every synced device over TLS, with safe-delete `.pool-trash` on filesystem deletes, permanent mesh delete from the UI, and keep-both conflict copies (`file (conflict - peer).ext`).
+- **Pool Folder Mesh Sync (`v2.2.0` FastCDC Delta + Resume)**: Designate a shared **Pool Folder** on each device and toggle **Sync ON** — files and nested subfolders automatically sync across every synced device over TLS:
+  - **FastCDC Content-Defined Chunking**: Files `≥ 1 MB` are split into deterministic 512 KB–4 MB chunks (identical across Desktop & Android); editing or replacing a large file only transfers the changed chunks over TLS and reuses unchanged chunks locally.
+  - **Automatic Resume**: Dropped Wi-Fi or Tailscale transfers resume from the last verified chunk instead of restarting from 0%.
+  - **Cross-Machine In-Place Updates (`baseSha256`)**: Replacing a file from *any* synced machine updates in place across the mesh; `(conflict - peer)` copies are only created on true simultaneous edits.
+  - **Scalable & Clean**: Incremental manifests (`sinceRev`), small-files-first queue, optional `.landropignore` rules, live Pool delta progress bar, safe-delete `.pool-trash` on filesystem deletes, and permanent mesh delete from the UI.
 - **Encrypted Password / Secret Sharing**: Share passwords, usernames, and notes between paired devices double-encrypted with **TLS 1.3 + AES-256-GCM**:
   - **RAM-Only Vault**: Never written to disk; wiped on expiry or app quit.
   - **Native OS Authentication Gate**: Requires Touch ID / macOS login password, Windows Hello / Windows password, Linux Polkit, or Android PIN / biometrics before revealing (`👁`) or copying.
@@ -97,7 +101,7 @@ cd android
 chmod +x build.sh
 ./build.sh
 ```
-The signed APK is output to `android/dist/lanDrop-v2.1.0.apk`.
+The signed APK is output to `android/dist/lanDrop-v2.2.0.apk`.
 
 ---
 

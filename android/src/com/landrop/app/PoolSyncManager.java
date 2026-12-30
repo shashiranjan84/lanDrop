@@ -4,6 +4,7 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -13,23 +14,27 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 
@@ -41,11 +46,14 @@ public class PoolSyncManager {
     public static class PoolEntry {
         public String relPath;
         public String sha256;
+        public String baseSha256;
         public long size;
         public long mtimeMs;
         public long updatedAt;
+        public long rev;
         public String originDeviceId;
         public String originName;
+        public List<FastCdc.Chunk> chunks;
         public boolean deleted;
         public boolean permanentDelete;
         public long deletedAt;
@@ -63,8 +71,21 @@ public class PoolSyncManager {
         }
     }
 
+    private static class PeerCursor {
+        String sessionId = "";
+        long rev = 0;
+        long lastNotifiedLocalRev = 0;
+    }
+
+    private static class IgnoreRule {
+        boolean dirOnly;
+        boolean hasSlash;
+        Pattern regex;
+        String prefix;
+    }
+
     private static final Set<String> IGNORED = new HashSet<>(Arrays.asList(
-            ".DS_Store", "Thumbs.db", "desktop.ini", ".pool-trash", ".git", ".svn"
+            ".DS_Store", "Thumbs.db", "desktop.ini", ".pool-trash", ".git", ".svn", ".landropignore"
     ));
 
     private final Context ctx;
@@ -73,7 +94,11 @@ public class PoolSyncManager {
     private final Listener listener;
     private final File stateFile;
     private final Map<String, PoolEntry> entries = new ConcurrentHashMap<>();
+    private final Map<String, PeerCursor> peerCursors = new ConcurrentHashMap<>();
     private final AtomicBoolean syncing = new AtomicBoolean(false);
+    private final AtomicBoolean pendingSync = new AtomicBoolean(false);
+    private String sessionId = UUID.randomUUID().toString();
+    private long currentRev = 0;
     private ScheduledExecutorService scheduler;
     private volatile String lastStatus = "Idle";
 
@@ -105,6 +130,12 @@ public class PoolSyncManager {
         return dir;
     }
 
+    private File getPartDir() {
+        File dir = new File(ctx.getExternalFilesDir(null), ".landrop-parts");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
     private boolean useSaf() {
         String uri = config.getPoolTreeUri();
         return uri != null && !uri.isEmpty();
@@ -113,7 +144,7 @@ public class PoolSyncManager {
     public static boolean isIgnoredSegment(String name) {
         if (name == null || name.isEmpty()) return true;
         if (IGNORED.contains(name)) return true;
-        if (name.startsWith(".landrop-tmp-")) return true;
+        if (name.startsWith(".landrop-tmp-") || name.startsWith(".landrop-part-")) return true;
         return name.endsWith(".tmp") || name.endsWith(".part") || name.endsWith(".crdownload");
     }
 
@@ -132,25 +163,100 @@ public class PoolSyncManager {
         return sb.length() == 0 ? null : sb.toString();
     }
 
+    private List<IgnoreRule> loadIgnoreRules() {
+        List<IgnoreRule> rules = new ArrayList<>();
+        try {
+            String raw = null;
+            if (useSaf()) {
+                Uri treeUri = Uri.parse(config.getPoolTreeUri());
+                Uri docUri = findSafChild(treeUri, DocumentsContract.getTreeDocumentId(treeUri), ".landropignore");
+                if (docUri != null) {
+                    try (InputStream is = ctx.getContentResolver().openInputStream(docUri)) {
+                        if (is != null) raw = readAllUtf8(is, 65536);
+                    }
+                }
+            } else {
+                File f = new File(getDefaultPoolDir(), ".landropignore");
+                if (f.isFile()) {
+                    try (FileInputStream fis = new FileInputStream(f)) {
+                        raw = readAllUtf8(fis, 65536);
+                    }
+                }
+            }
+            if (raw == null || raw.isEmpty()) return rules;
+            for (String line : raw.split("\\r?\\n")) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
+                boolean dirOnly = trimmed.endsWith("/");
+                String clean = trimmed.replaceAll("^/+", "").replaceAll("/+$", "");
+                if (clean.isEmpty()) continue;
+                IgnoreRule r = new IgnoreRule();
+                r.dirOnly = dirOnly;
+                r.hasSlash = clean.contains("/");
+                r.regex = globToPattern(clean);
+                r.prefix = clean + "/";
+                rules.add(r);
+            }
+        } catch (Exception ignored) {}
+        return rules;
+    }
+
+    private static Pattern globToPattern(String glob) {
+        StringBuilder sb = new StringBuilder("^");
+        for (int i = 0; i < glob.length(); i++) {
+            char c = glob.charAt(i);
+            if (c == '*') sb.append("[^/]*");
+            else if (c == '?') sb.append("[^/]");
+            else if (".+^${}()|[]\\".indexOf(c) >= 0) sb.append('\\').append(c);
+            else sb.append(c);
+        }
+        sb.append('$');
+        return Pattern.compile(sb.toString());
+    }
+
+    private static boolean isUserIgnored(List<IgnoreRule> rules, String relPath, boolean isDir) {
+        if (rules == null || rules.isEmpty()) return false;
+        String norm = relPath.replace('\\', '/').replaceAll("^/+", "");
+        String[] segs = norm.split("/");
+        for (IgnoreRule r : rules) {
+            if (r.hasSlash) {
+                if (r.regex.matcher(norm).matches() || norm.startsWith(r.prefix)) return true;
+            } else {
+                for (int i = 0; i < segs.length; i++) {
+                    if (segs[i].isEmpty()) continue;
+                    boolean segIsDir = (i < segs.length - 1) || isDir;
+                    if (r.dirOnly && !segIsDir) continue;
+                    if (r.regex.matcher(segs[i]).matches()) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public synchronized void scanLocal() {
+        List<IgnoreRule> ignoreRules = loadIgnoreRules();
         Set<String> seen = new HashSet<>();
         boolean changed = false;
         try {
             if (useSaf()) {
                 Uri treeUri = Uri.parse(config.getPoolTreeUri());
                 String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
-                changed |= scanSafDir(treeUri, rootDocId, "", seen);
+                changed |= scanSafDir(treeUri, rootDocId, "", seen, ignoreRules);
             } else {
-                changed |= scanLocalFileDir(getDefaultPoolDir(), "", seen);
+                changed |= scanLocalFileDir(getDefaultPoolDir(), "", seen, ignoreRules);
             }
         } catch (Exception ignored) {}
 
         long now = System.currentTimeMillis();
         for (PoolEntry e : entries.values()) {
             if (!e.deleted && !seen.contains(e.relPath)) {
+                if (isUserIgnored(ignoreRules, e.relPath, false)) continue;
+                currentRev += 1;
                 e.deleted = true;
                 e.deletedAt = now;
                 e.updatedAt = now;
+                e.rev = currentRev;
+                e.chunks = null;
                 e.originDeviceId = config.getDeviceId();
                 e.originName = config.getDeviceName();
                 changed = true;
@@ -160,7 +266,7 @@ public class PoolSyncManager {
         emitStatus();
     }
 
-    private boolean scanLocalFileDir(File dir, String prefix, Set<String> seen) throws Exception {
+    private boolean scanLocalFileDir(File dir, String prefix, Set<String> seen, List<IgnoreRule> ignoreRules) throws Exception {
         boolean changed = false;
         File[] list = dir.listFiles();
         if (list == null) return false;
@@ -168,29 +274,43 @@ public class PoolSyncManager {
             if (isIgnoredSegment(f.getName())) continue;
             String rel = prefix.isEmpty() ? f.getName() : (prefix + "/" + f.getName());
             if (f.isDirectory()) {
-                changed |= scanLocalFileDir(f, rel, seen);
+                if (isUserIgnored(ignoreRules, rel, true)) continue;
+                changed |= scanLocalFileDir(f, rel, seen, ignoreRules);
             } else if (f.isFile()) {
+                if (isUserIgnored(ignoreRules, rel, false)) continue;
                 seen.add(rel);
                 long size = f.length();
                 long mtime = f.lastModified();
                 PoolEntry existing = entries.get(rel);
-                if (existing != null && !existing.deleted && existing.size == size && Math.abs(existing.mtimeMs - mtime) < 1000) {
+                boolean isRacyRecent = Math.abs(System.currentTimeMillis() - mtime) < 2000;
+                if (existing != null && !existing.deleted && !isRacyRecent && existing.size == size
+                        && Math.abs(existing.mtimeMs - mtime) < 1000
+                        && (size < FastCdc.CHUNK_THRESHOLD || existing.chunks != null)) {
                     continue;
                 }
-                String hash = sha256Stream(new FileInputStream(f));
-                if (existing != null && !existing.deleted && hash.equals(existing.sha256)) {
+                FastCdc.Result res = FastCdc.hashAndChunk(new FileInputStream(f), size, false);
+                if (existing != null && !existing.deleted && res.sha256.equals(existing.sha256)) {
                     existing.size = size;
                     existing.mtimeMs = mtime;
+                    if (res.chunks != null && existing.chunks == null) {
+                        existing.chunks = res.chunks;
+                        changed = true;
+                    }
                     continue;
                 }
+                String prevSha = (existing != null && !existing.deleted && existing.sha256 != null) ? existing.sha256 : "";
+                currentRev += 1;
                 PoolEntry ne = new PoolEntry();
                 ne.relPath = rel;
-                ne.sha256 = hash;
+                ne.sha256 = res.sha256;
+                ne.baseSha256 = prevSha;
                 ne.size = size;
                 ne.mtimeMs = mtime;
                 ne.updatedAt = System.currentTimeMillis();
+                ne.rev = currentRev;
                 ne.originDeviceId = config.getDeviceId();
                 ne.originName = config.getDeviceName();
+                ne.chunks = res.chunks;
                 ne.deleted = false;
                 ne.deletedAt = 0;
                 entries.put(rel, ne);
@@ -200,7 +320,7 @@ public class PoolSyncManager {
         return changed;
     }
 
-    private boolean scanSafDir(Uri treeUri, String parentDocId, String prefix, Set<String> seen) throws Exception {
+    private boolean scanSafDir(Uri treeUri, String parentDocId, String prefix, Set<String> seen, List<IgnoreRule> ignoreRules) throws Exception {
         boolean changed = false;
         ContentResolver cr = ctx.getContentResolver();
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
@@ -222,35 +342,48 @@ public class PoolSyncManager {
                 if (isIgnoredSegment(name)) continue;
                 String rel = prefix.isEmpty() ? name : (prefix + "/" + name);
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                    changed |= scanSafDir(treeUri, docId, rel, seen);
+                    if (isUserIgnored(ignoreRules, rel, true)) continue;
+                    changed |= scanSafDir(treeUri, docId, rel, seen, ignoreRules);
                 } else {
+                    if (isUserIgnored(ignoreRules, rel, false)) continue;
                     seen.add(rel);
                     PoolEntry existing = entries.get(rel);
-                    if (existing != null && !existing.deleted && existing.size == size && Math.abs(existing.mtimeMs - mtime) < 1000) {
+                    boolean isRacyRecent = Math.abs(System.currentTimeMillis() - mtime) < 2000;
+                    if (existing != null && !existing.deleted && !isRacyRecent && existing.size == size
+                            && Math.abs(existing.mtimeMs - mtime) < 1000
+                            && (size < FastCdc.CHUNK_THRESHOLD || existing.chunks != null)) {
                         continue;
                     }
                     Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
-                    try (InputStream is = cr.openInputStream(docUri)) {
-                        if (is == null) continue;
-                        String hash = sha256Stream(is);
-                        if (existing != null && !existing.deleted && hash.equals(existing.sha256)) {
-                            existing.size = size;
-                            existing.mtimeMs = mtime;
-                            continue;
+                    InputStream is = cr.openInputStream(docUri);
+                    if (is == null) continue;
+                    FastCdc.Result res = FastCdc.hashAndChunk(is, size, false);
+                    if (existing != null && !existing.deleted && res.sha256.equals(existing.sha256)) {
+                        existing.size = res.size;
+                        existing.mtimeMs = mtime;
+                        if (res.chunks != null && existing.chunks == null) {
+                            existing.chunks = res.chunks;
+                            changed = true;
                         }
-                        PoolEntry ne = new PoolEntry();
-                        ne.relPath = rel;
-                        ne.sha256 = hash;
-                        ne.size = size;
-                        ne.mtimeMs = mtime;
-                        ne.updatedAt = System.currentTimeMillis();
-                        ne.originDeviceId = config.getDeviceId();
-                        ne.originName = config.getDeviceName();
-                        ne.deleted = false;
-                        ne.deletedAt = 0;
-                        entries.put(rel, ne);
-                        changed = true;
+                        continue;
                     }
+                    String prevSha = (existing != null && !existing.deleted && existing.sha256 != null) ? existing.sha256 : "";
+                    currentRev += 1;
+                    PoolEntry ne = new PoolEntry();
+                    ne.relPath = rel;
+                    ne.sha256 = res.sha256;
+                    ne.baseSha256 = prevSha;
+                    ne.size = res.size;
+                    ne.mtimeMs = mtime;
+                    ne.updatedAt = System.currentTimeMillis();
+                    ne.rev = currentRev;
+                    ne.originDeviceId = config.getDeviceId();
+                    ne.originName = config.getDeviceName();
+                    ne.chunks = res.chunks;
+                    ne.deleted = false;
+                    ne.deletedAt = 0;
+                    entries.put(rel, ne);
+                    changed = true;
                 }
             }
         }
@@ -258,29 +391,85 @@ public class PoolSyncManager {
     }
 
     public JSONObject buildManifestJson() throws Exception {
+        return buildManifestJson(0, "");
+    }
+
+    public JSONObject buildManifestJson(long sinceRev, String clientSessionId) throws Exception {
         JSONObject root = new JSONObject();
-        root.put("enabled", config.isPoolSyncEnabled());
+        boolean enabled = config.isPoolSyncEnabled();
+        root.put("enabled", enabled);
+        root.put("protocolVersion", 2);
+        root.put("sessionId", sessionId);
         root.put("deviceId", config.getDeviceId());
         root.put("deviceName", config.getDeviceName());
         JSONArray arr = new JSONArray();
-        if (config.isPoolSyncEnabled()) {
+        boolean useIncremental = false;
+        if (enabled) {
             scanLocal();
+            useIncremental = clientSessionId != null && clientSessionId.equals(sessionId)
+                    && sinceRev > 0 && sinceRev <= currentRev;
             for (PoolEntry e : entries.values()) {
+                if (useIncremental && e.rev <= sinceRev) continue;
                 JSONObject o = new JSONObject();
                 o.put("relPath", e.relPath);
                 o.put("sha256", e.sha256 == null ? "" : e.sha256);
+                o.put("baseSha256", e.baseSha256 == null ? "" : e.baseSha256);
                 o.put("size", e.size);
                 o.put("mtimeMs", e.mtimeMs);
                 o.put("updatedAt", e.updatedAt);
+                o.put("rev", e.rev);
                 o.put("originDeviceId", e.originDeviceId == null ? "" : e.originDeviceId);
                 o.put("originName", e.originName == null ? "" : e.originName);
                 o.put("deleted", e.deleted);
                 o.put("permanentDelete", e.permanentDelete);
                 o.put("deletedAt", e.deletedAt);
+                o.put("hasChunks", !e.deleted && e.chunks != null && !e.chunks.isEmpty());
                 arr.put(o);
             }
         }
+        root.put("rev", currentRev);
+        root.put("incremental", useIncremental);
         root.put("files", arr);
+        return root;
+    }
+
+    public JSONObject buildChunksJson(String rawRelPath) throws Exception {
+        if (!config.isPoolSyncEnabled()) return null;
+        String rel = normalizeRelPath(rawRelPath);
+        if (rel == null) return null;
+        PoolEntry meta = entries.get(rel);
+        List<FastCdc.Chunk> chunks = (meta != null && !meta.deleted) ? meta.chunks : null;
+        String sha = meta != null ? meta.sha256 : "";
+        long size = meta != null ? meta.size : 0;
+
+        if (chunks == null || chunks.isEmpty()) {
+            StreamTarget st = openPoolFileForRead(rel);
+            if (st == null) return null;
+            FastCdc.Result res = FastCdc.hashAndChunk(st.in, st.size, true);
+            chunks = res.chunks;
+            sha = res.sha256;
+            size = res.size;
+            if (meta != null && !meta.deleted && sha.equals(meta.sha256)) {
+                meta.chunks = chunks;
+                saveState();
+            }
+        }
+
+        JSONObject root = new JSONObject();
+        root.put("relPath", rel);
+        root.put("sha256", sha == null ? "" : sha);
+        root.put("size", size);
+        JSONArray arr = new JSONArray();
+        if (chunks != null) {
+            for (FastCdc.Chunk c : chunks) {
+                JSONObject co = new JSONObject();
+                co.put("o", c.offset);
+                co.put("l", c.length);
+                co.put("h", c.sha256);
+                arr.put(co);
+            }
+        }
+        root.put("chunks", arr);
         return root;
     }
 
@@ -295,7 +484,13 @@ public class PoolSyncManager {
             if (docUri == null) return null;
             InputStream is = ctx.getContentResolver().openInputStream(docUri);
             if (is == null) return null;
-            return new StreamTarget(is, meta != null ? meta.size : -1, meta != null ? meta.sha256 : "");
+            long sz = meta != null ? meta.size : -1;
+            if (sz < 0) {
+                try (ParcelFileDescriptor pfd = ctx.getContentResolver().openFileDescriptor(docUri, "r")) {
+                    if (pfd != null) sz = pfd.getStatSize();
+                } catch (Exception ignored) {}
+            }
+            return new StreamTarget(is, sz, meta != null ? meta.sha256 : "");
         } else {
             File root = getDefaultPoolDir().getCanonicalFile();
             File f = new File(root, rel).getCanonicalFile();
@@ -310,18 +505,25 @@ public class PoolSyncManager {
             emitStatus();
             return;
         }
-        if (!syncing.compareAndSet(false, true)) return;
+        if (!syncing.compareAndSet(false, true)) {
+            pendingSync.set(true);
+            return;
+        }
         try {
-            lastStatus = "Syncing...";
-            emitStatus();
-            scanLocal();
-            if (discovery != null) {
-                for (DiscoveryManager.Peer p : discovery.listPeers()) {
-                    if (p.trusted) {
-                        syncWithPeer(p);
+            do {
+                pendingSync.set(false);
+                if (!config.isPoolSyncEnabled()) break;
+                lastStatus = "Syncing...";
+                emitStatus();
+                scanLocal();
+                if (discovery != null) {
+                    for (DiscoveryManager.Peer p : discovery.listPeers()) {
+                        if (p.trusted) {
+                            syncWithPeer(p);
+                        }
                     }
                 }
-            }
+            } while (pendingSync.get());
             lastStatus = "Synced ✓";
         } catch (Exception e) {
             lastStatus = "Sync error: " + e.getMessage();
@@ -344,11 +546,17 @@ public class PoolSyncManager {
 
         try {
             SSLContext sc = TlsHelper.createPinningClientSslContext(td.fingerprint);
+            PeerCursor cursor = peerCursors.get(peer.deviceId);
+            String query = (cursor != null && cursor.sessionId != null && !cursor.sessionId.isEmpty() && cursor.rev > 0)
+                    ? ("?sinceRev=" + cursor.rev + "&sessionId=" + URLEncoder.encode(cursor.sessionId, "UTF-8"))
+                    : "";
+
             JSONObject manifest = null;
             String activeHost = peer.host;
             for (String host : candidates) {
                 try {
-                    manifest = getJson("https://" + host + ":" + peer.port + "/api/pool/manifest", sc, td.outgoingToken, config.getDeviceId());
+                    manifest = getJson("https://" + host + ":" + peer.port + "/api/pool/manifest" + query,
+                            sc, td.outgoingToken, config.getDeviceId());
                     activeHost = host;
                     break;
                 } catch (Exception ignored) {}
@@ -357,36 +565,56 @@ public class PoolSyncManager {
 
             JSONArray remoteFiles = manifest.optJSONArray("files");
             if (remoteFiles == null) return;
-            Map<String, JSONObject> remoteMap = new HashMap<>();
-            boolean changed = false;
 
+            List<IgnoreRule> ignoreRules = loadIgnoreRules();
+            List<JSONObject> orderedRemote = new ArrayList<>();
+            Map<String, JSONObject> remoteMap = new HashMap<>();
             for (int i = 0; i < remoteFiles.length(); i++) {
                 JSONObject r = remoteFiles.getJSONObject(i);
                 String rel = normalizeRelPath(r.optString("relPath", ""));
-                if (rel == null) continue;
+                if (rel == null || isUserIgnored(ignoreRules, rel, false)) continue;
+                r.put("_cleanRel", rel);
                 remoteMap.put(rel, r);
+                orderedRemote.add(r);
+            }
 
+            // Small-files-first queue: deletes first, then smallest -> largest
+            Collections.sort(orderedRemote, (a, b) -> {
+                boolean da = a.optBoolean("deleted", false);
+                boolean db = b.optBoolean("deleted", false);
+                if (da != db) return da ? -1 : 1;
+                return Long.compare(a.optLong("size", 0), b.optLong("size", 0));
+            });
+
+            boolean changed = false;
+            boolean allApplied = true;
+
+            for (JSONObject r : orderedRemote) {
+                String rel = r.getString("_cleanRel");
                 boolean rDel = r.optBoolean("deleted", false);
                 boolean rPerm = r.optBoolean("permanentDelete", false);
                 long rDelAt = r.optLong("deletedAt", r.optLong("updatedAt", 0));
                 long rUpd = r.optLong("updatedAt", 0);
+                long rSize = r.optLong("size", 0);
                 String rSha = r.optString("sha256", "");
+                String rBaseSha = r.optString("baseSha256", "");
                 String rOriginId = r.optString("originDeviceId", peer.deviceId);
                 String rOriginName = r.optString("originName", peer.name);
+                boolean rHasChunks = r.optBoolean("hasChunks", false);
 
                 PoolEntry local = entries.get(rel);
 
                 if (rDel) {
                     if (local != null && !local.deleted && rDelAt > local.updatedAt) {
-                        if (rPerm) {
-                            permanentDeleteLocalOnly(rel);
-                        } else {
-                            safeTrashLocal(rel);
-                        }
+                        if (rPerm) permanentDeleteLocalOnly(rel);
+                        else safeTrashLocal(rel);
+                        currentRev += 1;
                         local.deleted = true;
                         local.permanentDelete = rPerm;
                         local.deletedAt = rDelAt;
                         local.updatedAt = rUpd;
+                        local.rev = currentRev;
+                        local.chunks = null;
                         changed = true;
                     }
                     continue;
@@ -395,44 +623,266 @@ public class PoolSyncManager {
                 if (local != null && local.deleted && local.deletedAt > rUpd) continue;
                 if (local != null && !local.deleted && rSha.equalsIgnoreCase(local.sha256)) continue;
 
+                // Causal baseSha256 check: if WE edited remote's current version, skip pull
+                if (local != null && !local.deleted && local.baseSha256 != null && !local.baseSha256.isEmpty()
+                        && local.baseSha256.equalsIgnoreCase(rSha)) {
+                    continue;
+                }
+
+                boolean isDirectDescendant = local != null && !local.deleted && !rBaseSha.isEmpty()
+                        && rBaseSha.equalsIgnoreCase(local.sha256);
+                boolean isSameOriginUpdate = local != null && !local.deleted && local.originDeviceId != null
+                        && local.originDeviceId.equals(rOriginId);
                 boolean isConflict = local != null && !local.deleted && !rSha.equalsIgnoreCase(local.sha256)
-                        && local.originDeviceId != null && !local.originDeviceId.equals(rOriginId);
+                        && !isDirectDescendant && !isSameOriginUpdate;
 
                 String destRel = isConflict ? makeConflictRelPath(rel, rOriginName) : rel;
                 if (isConflict) {
                     PoolEntry existingConflict = entries.get(destRel);
                     if (existingConflict != null && rSha.equalsIgnoreCase(existingConflict.sha256)) continue;
-                } else if (local != null && !local.deleted && rUpd < local.updatedAt) {
+                } else if (local != null && !local.deleted && !isDirectDescendant && rUpd < local.updatedAt) {
                     continue;
                 }
 
-                PoolEntry saved = downloadPoolFile(activeHost, peer.port, rel, destRel, rSha, sc, td.outgoingToken, config.getDeviceId(), rUpd, rOriginId, rOriginName);
+                lastStatus = "Syncing " + destRel + "...";
+                emitStatus();
+
+                PoolEntry saved = (rHasChunks && rSize >= FastCdc.CHUNK_THRESHOLD)
+                        ? downloadPoolFileDelta(activeHost, peer.port, rel, destRel, rSha, rBaseSha, rSize,
+                                local != null && !local.deleted ? local : null,
+                                sc, td.outgoingToken, config.getDeviceId(), rUpd, rOriginId, rOriginName)
+                        : downloadPoolFileDirect(activeHost, peer.port, rel, destRel, rSha, rBaseSha,
+                                sc, td.outgoingToken, config.getDeviceId(), rUpd, rOriginId, rOriginName);
+
                 if (saved != null) {
+                    currentRev += 1;
+                    saved.rev = currentRev;
                     entries.put(destRel, saved);
                     changed = true;
+                } else {
+                    allApplied = false;
                 }
             }
 
             if (changed) saveState();
 
-            // Notify peer if we have files/tombstones they need
-            boolean peerNeedsPull = false;
-            for (PoolEntry local : entries.values()) {
-                JSONObject rf = remoteMap.get(local.relPath);
-                if (rf == null && !local.deleted) { peerNeedsPull = true; break; }
-                if (rf != null && !rf.optBoolean("deleted", false) && local.deleted && local.deletedAt > rf.optLong("updatedAt", 0)) {
-                    peerNeedsPull = true; break;
+            long prevNotified = cursor != null ? cursor.lastNotifiedLocalRev : 0;
+            String remoteSession = manifest.optString("sessionId", "");
+            long remoteRev = manifest.optLong("rev", 0);
+            if (allApplied && !remoteSession.isEmpty() && remoteRev >= 0) {
+                PeerCursor next = cursor != null ? cursor : new PeerCursor();
+                next.sessionId = remoteSession;
+                next.rev = remoteRev;
+                peerCursors.put(peer.deviceId, next);
+            }
+
+            boolean peerNeedsPull = currentRev > prevNotified;
+            if (!peerNeedsPull && !manifest.optBoolean("incremental", false)) {
+                for (PoolEntry local : entries.values()) {
+                    JSONObject rf = remoteMap.get(local.relPath);
+                    if (rf == null && !local.deleted) { peerNeedsPull = true; break; }
+                    if (rf != null && !rf.optBoolean("deleted", false) && local.deleted && local.deletedAt > rf.optLong("updatedAt", 0)) {
+                        peerNeedsPull = true; break;
+                    }
+                    if (rf != null && !local.deleted && !rf.optBoolean("deleted", false)
+                            && local.sha256 != null && !local.sha256.equalsIgnoreCase(rf.optString("sha256", ""))
+                            && ((local.baseSha256 != null && local.baseSha256.equalsIgnoreCase(rf.optString("sha256", "")))
+                                || local.updatedAt > rf.optLong("updatedAt", 0))) {
+                        peerNeedsPull = true; break;
+                    }
                 }
             }
+
             if (peerNeedsPull) {
+                PeerCursor next = peerCursors.get(peer.deviceId);
+                if (next == null) { next = new PeerCursor(); peerCursors.put(peer.deviceId, next); }
+                next.lastNotifiedLocalRev = currentRev;
                 postEmpty("https://" + activeHost + ":" + peer.port + "/api/pool/notify", sc, td.outgoingToken, config.getDeviceId());
             }
         } catch (Exception ignored) {}
     }
 
-    private PoolEntry downloadPoolFile(String host, int port, String remoteRel, String destRel, String expectedSha,
-                                       SSLContext sc, String token, String deviceId,
-                                       long updatedAt, String originId, String originName) {
+    /**
+     * FastCDC chunked delta + resumable download for >= 1 MB files.
+     * Reuses unchanged chunks directly from the local basis file (0 network bytes) and persists
+     * chunk completion in a small sidecar JSON so dropped Wi-Fi/Tailscale connections resume cleanly.
+     */
+    private PoolEntry downloadPoolFileDelta(String host, int port, String remoteRel, String destRel,
+                                            String expectedSha, String baseSha, long expectedSize,
+                                            PoolEntry localBasis, SSLContext sc, String token, String deviceId,
+                                            long updatedAt, String originId, String originName) {
+        try {
+            String chunksUrl = "https://" + host + ":" + port + "/api/pool/chunks?path=" + URLEncoder.encode(remoteRel, "UTF-8");
+            JSONObject chunkMeta = getJson(chunksUrl, sc, token, deviceId);
+            JSONArray chunksArr = chunkMeta.optJSONArray("chunks");
+            String targetSha = chunkMeta.optString("sha256", expectedSha);
+            long targetSize = chunkMeta.optLong("size", expectedSize);
+            if (chunksArr == null || chunksArr.length() == 0 || targetSha.isEmpty()) {
+                return downloadPoolFileDirect(host, port, remoteRel, destRel, expectedSha, baseSha, sc, token, deviceId, updatedAt, originId, originName);
+            }
+
+            List<FastCdc.Chunk> remoteChunks = new ArrayList<>();
+            for (int i = 0; i < chunksArr.length(); i++) {
+                JSONObject co = chunksArr.getJSONObject(i);
+                remoteChunks.add(new FastCdc.Chunk(co.getLong("o"), co.getInt("l"), co.getString("h")));
+            }
+
+            // Build reusable local chunk lookup from existing basis file
+            Map<String, FastCdc.Chunk> basisIndex = new HashMap<>();
+            File basisLocalFile = null;
+            Uri basisSafUri = null;
+            if (localBasis != null) {
+                String bRel = localBasis.relPath != null ? localBasis.relPath : destRel;
+                if (useSaf()) {
+                    basisSafUri = findSafDocByRelPath(Uri.parse(config.getPoolTreeUri()), bRel);
+                } else {
+                    File bf = new File(getDefaultPoolDir(), bRel);
+                    if (bf.isFile()) basisLocalFile = bf;
+                }
+                List<FastCdc.Chunk> bChunks = localBasis.chunks;
+                if ((bChunks == null || bChunks.isEmpty()) && (basisLocalFile != null || basisSafUri != null)) {
+                    StreamTarget st = openPoolFileForRead(bRel);
+                    if (st != null) bChunks = FastCdc.hashAndChunk(st.in, st.size, true).chunks;
+                }
+                if (bChunks != null) {
+                    for (FastCdc.Chunk bc : bChunks) {
+                        if (!basisIndex.containsKey(bc.sha256)) basisIndex.put(bc.sha256, bc);
+                    }
+                }
+            }
+
+            String tag = targetSha.substring(0, Math.min(16, targetSha.length()));
+            File partFile = new File(getPartDir(), ".landrop-part-" + tag);
+            File sidecar = new File(getPartDir(), ".landrop-part-" + tag + ".json");
+            Set<Integer> doneSet = new HashSet<>();
+            if (partFile.exists() && sidecar.exists()) {
+                try {
+                    JSONObject prev = new JSONObject(readAllUtf8(new FileInputStream(sidecar), 262144));
+                    if (targetSha.equalsIgnoreCase(prev.optString("targetSha", "")) && prev.optLong("totalSize", -1) == targetSize) {
+                        JSONArray arr = prev.optJSONArray("done");
+                        if (arr != null) for (int i = 0; i < arr.length(); i++) doneSet.add(arr.getInt(i));
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            // For SAF basis reuse, read needed local basis chunks in a single sequential pass if any overlap
+            Map<String, byte[]> safReusedChunks = new HashMap<>();
+            if (basisSafUri != null && !basisIndex.isEmpty()) {
+                Set<String> needed = new HashSet<>();
+                for (int i = 0; i < remoteChunks.size(); i++) {
+                    if (!doneSet.contains(i) && basisIndex.containsKey(remoteChunks.get(i).sha256)) {
+                        needed.add(remoteChunks.get(i).sha256);
+                    }
+                }
+                if (!needed.isEmpty()) {
+                    List<FastCdc.Chunk> toRead = new ArrayList<>();
+                    for (String h : needed) toRead.add(basisIndex.get(h));
+                    Collections.sort(toRead, (a, b) -> Long.compare(a.offset, b.offset));
+                    try (InputStream bis = ctx.getContentResolver().openInputStream(basisSafUri)) {
+                        if (bis != null) {
+                            long curPos = 0;
+                            for (FastCdc.Chunk bc : toRead) {
+                                if (bc.offset > curPos) skipFully(bis, bc.offset - curPos);
+                                curPos = bc.offset;
+                                byte[] data = readExactBytes(bis, bc.length);
+                                curPos += data.length;
+                                if (data.length == bc.length && bc.sha256.equalsIgnoreCase(sha256Bytes(data))) {
+                                    safReusedChunks.put(bc.sha256, data);
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+
+            try (RandomAccessFile partRaf = new RandomAccessFile(partFile, "rw");
+                 RandomAccessFile basisRaf = (basisLocalFile != null) ? new RandomAccessFile(basisLocalFile, "r") : null) {
+                for (int i = 0; i < remoteChunks.size(); i++) {
+                    FastCdc.Chunk rc = remoteChunks.get(i);
+                    if (doneSet.contains(i)) {
+                        if (partRaf.length() >= rc.offset + rc.length) {
+                            byte[] check = new byte[rc.length];
+                            partRaf.seek(rc.offset);
+                            partRaf.readFully(check);
+                            if (rc.sha256.equalsIgnoreCase(sha256Bytes(check))) continue;
+                        }
+                        doneSet.remove(i);
+                    }
+
+                    byte[] chunkData = null;
+                    if (safReusedChunks.containsKey(rc.sha256)) {
+                        chunkData = safReusedChunks.remove(rc.sha256);
+                    } else if (basisRaf != null && basisIndex.containsKey(rc.sha256)) {
+                        FastCdc.Chunk hit = basisIndex.get(rc.sha256);
+                        if (hit.length == rc.length && basisRaf.length() >= hit.offset + hit.length) {
+                            byte[] cand = new byte[hit.length];
+                            basisRaf.seek(hit.offset);
+                            basisRaf.readFully(cand);
+                            if (rc.sha256.equalsIgnoreCase(sha256Bytes(cand))) {
+                                chunkData = cand;
+                            }
+                        }
+                    }
+
+                    if (chunkData == null) {
+                        for (int attempt = 0; attempt < 3; attempt++) {
+                            byte[] fetched = fetchFileRange(host, port, remoteRel, rc.offset, rc.offset + rc.length - 1, sc, token, deviceId);
+                            if (fetched != null && fetched.length == rc.length && rc.sha256.equalsIgnoreCase(sha256Bytes(fetched))) {
+                                chunkData = fetched;
+                                break;
+                            }
+                        }
+                        if (chunkData == null) {
+                            saveResumeSidecar(sidecar, targetSha, targetSize, doneSet);
+                            return null;
+                        }
+                    }
+
+                    partRaf.seek(rc.offset);
+                    partRaf.write(chunkData);
+                    doneSet.add(i);
+                    saveResumeSidecar(sidecar, targetSha, targetSize, doneSet);
+                }
+                partRaf.setLength(targetSize);
+            }
+
+            String finalSha = sha256Stream(new FileInputStream(partFile));
+            if (!targetSha.equalsIgnoreCase(finalSha)) {
+                partFile.delete();
+                sidecar.delete();
+                return null;
+            }
+
+            long mtime = commitFileToPool(partFile, destRel);
+            sidecar.delete();
+            if (partFile.exists()) partFile.delete();
+            if (mtime < 0) return null;
+
+            PoolEntry pe = new PoolEntry();
+            pe.relPath = destRel;
+            pe.sha256 = finalSha;
+            pe.baseSha256 = baseSha != null ? baseSha : "";
+            pe.size = targetSize;
+            pe.mtimeMs = mtime;
+            pe.updatedAt = updatedAt > 0 ? updatedAt : System.currentTimeMillis();
+            pe.originDeviceId = originId;
+            pe.originName = originName;
+            pe.chunks = remoteChunks;
+            pe.deleted = false;
+            pe.deletedAt = 0;
+            return pe;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * Direct streaming download for small (<1MB) files or legacy peers without chunk maps.
+     * Streams straight to SAF/Pool destination without cacheDir double-copy!
+     */
+    private PoolEntry downloadPoolFileDirect(String host, int port, String remoteRel, String destRel,
+                                             String expectedSha, String baseSha, SSLContext sc, String token, String deviceId,
+                                             long updatedAt, String originId, String originName) {
         try {
             String url = "https://" + host + ":" + port + "/api/pool/file?path=" + URLEncoder.encode(remoteRel, "UTF-8");
             HttpsURLConnection conn = openConn(url, "GET", sc, 30000);
@@ -442,29 +892,64 @@ public class PoolSyncManager {
                 if (conn.getResponseCode() != 200) return null;
                 MessageDigest md = MessageDigest.getInstance("SHA-256");
                 long total = 0;
-                File tmp = new File(ctx.getCacheDir(), "pool-" + System.currentTimeMillis() + ".tmp");
-                try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(tmp)) {
-                    byte[] buf = new byte[65536];
-                    int n;
-                    while ((n = is.read(buf)) > 0) {
-                        fos.write(buf, 0, n);
-                        md.update(buf, 0, n);
-                        total += n;
-                    }
-                }
-                String actualSha = TransferClient.bytesToHex(md.digest());
-                if (expectedSha != null && !expectedSha.isEmpty() && !expectedSha.equalsIgnoreCase(actualSha)) {
-                    tmp.delete();
-                    return null;
-                }
+                long mtime;
+                String actualSha;
 
-                long mtime = writeTempToPool(tmp, destRel);
-                tmp.delete();
-                if (mtime < 0) return null;
+                if (useSaf()) {
+                    Uri target = openOrCreateSafTarget(destRel);
+                    if (target == null) return null;
+                    try (InputStream is = conn.getInputStream();
+                         OutputStream os = ctx.getContentResolver().openOutputStream(target, "wt")) {
+                        if (os == null) return null;
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = is.read(buf)) > 0) {
+                            os.write(buf, 0, n);
+                            md.update(buf, 0, n);
+                            total += n;
+                        }
+                    }
+                    actualSha = TransferClient.bytesToHex(md.digest());
+                    if (expectedSha != null && !expectedSha.isEmpty() && !expectedSha.equalsIgnoreCase(actualSha)) {
+                        try { DocumentsContract.deleteDocument(ctx.getContentResolver(), target); } catch (Exception ignored) {}
+                        return null;
+                    }
+                    mtime = System.currentTimeMillis();
+                } else {
+                    File dest = new File(getDefaultPoolDir(), destRel);
+                    File parent = dest.getParentFile();
+                    if (parent != null && !parent.exists()) parent.mkdirs();
+                    File tmp = new File(parent, ".landrop-tmp-pool-" + System.currentTimeMillis());
+                    try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(tmp)) {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = is.read(buf)) > 0) {
+                            fos.write(buf, 0, n);
+                            md.update(buf, 0, n);
+                            total += n;
+                        }
+                    }
+                    actualSha = TransferClient.bytesToHex(md.digest());
+                    if (expectedSha != null && !expectedSha.isEmpty() && !expectedSha.equalsIgnoreCase(actualSha)) {
+                        tmp.delete();
+                        return null;
+                    }
+                    if (dest.exists()) dest.delete();
+                    if (!tmp.renameTo(dest)) {
+                        try (FileInputStream fis = new FileInputStream(tmp); FileOutputStream fos = new FileOutputStream(dest)) {
+                            byte[] buf = new byte[65536];
+                            int n;
+                            while ((n = fis.read(buf)) > 0) fos.write(buf, 0, n);
+                        }
+                        tmp.delete();
+                    }
+                    mtime = dest.lastModified();
+                }
 
                 PoolEntry pe = new PoolEntry();
                 pe.relPath = destRel;
-                pe.sha256 = actualSha;
+                pe.sha256 = (expectedSha != null && !expectedSha.isEmpty()) ? expectedSha : actualSha;
+                pe.baseSha256 = baseSha != null ? baseSha : "";
                 pe.size = total;
                 pe.mtimeMs = mtime;
                 pe.updatedAt = updatedAt > 0 ? updatedAt : System.currentTimeMillis();
@@ -481,23 +966,57 @@ public class PoolSyncManager {
         }
     }
 
-    private long writeTempToPool(File tmp, String destRel) throws Exception {
-        if (useSaf()) {
-            Uri treeUri = Uri.parse(config.getPoolTreeUri());
-            String[] segs = destRel.split("/");
-            String parentDocId = DocumentsContract.getTreeDocumentId(treeUri);
-            for (int i = 0; i < segs.length - 1; i++) {
-                parentDocId = ensureSafSubdir(treeUri, parentDocId, segs[i]);
-                if (parentDocId == null) return -1;
+    private byte[] fetchFileRange(String host, int port, String remoteRel, long start, long end,
+                                  SSLContext sc, String token, String deviceId) {
+        try {
+            String url = "https://" + host + ":" + port + "/api/pool/file?path=" + URLEncoder.encode(remoteRel, "UTF-8");
+            HttpsURLConnection conn = openConn(url, "GET", sc, 30000);
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            conn.setRequestProperty("X-Device-Id", deviceId);
+            conn.setRequestProperty("Range", "bytes=" + start + "-" + end);
+            try {
+                int code = conn.getResponseCode();
+                if (code != 206 && code != 200) return null;
+                int expectedLen = (int) (end - start + 1);
+                try (InputStream is = conn.getInputStream()) {
+                    if (code == 200) {
+                        skipFully(is, start);
+                        return readExactBytes(is, expectedLen);
+                    }
+                    return readExactBytes(is, expectedLen);
+                }
+            } finally {
+                conn.disconnect();
             }
-            String fileName = segs[segs.length - 1];
-            Uri existing = findSafChild(treeUri, parentDocId, fileName);
-            ContentResolver cr = ctx.getContentResolver();
-            Uri target = existing != null
-                    ? existing
-                    : DocumentsContract.createDocument(cr, DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId), StorageHelper.guessMimeType(fileName), fileName);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private Uri openOrCreateSafTarget(String destRel) throws Exception {
+        Uri treeUri = Uri.parse(config.getPoolTreeUri());
+        String[] segs = destRel.split("/");
+        String parentDocId = DocumentsContract.getTreeDocumentId(treeUri);
+        for (int i = 0; i < segs.length - 1; i++) {
+            parentDocId = ensureSafSubdir(treeUri, parentDocId, segs[i]);
+            if (parentDocId == null) return null;
+        }
+        String fileName = segs[segs.length - 1];
+        Uri existing = findSafChild(treeUri, parentDocId, fileName);
+        if (existing != null) return existing;
+        return DocumentsContract.createDocument(
+                ctx.getContentResolver(),
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId),
+                StorageHelper.guessMimeType(fileName),
+                fileName);
+    }
+
+    private long commitFileToPool(File src, String destRel) throws Exception {
+        if (useSaf()) {
+            Uri target = openOrCreateSafTarget(destRel);
             if (target == null) return -1;
-            try (InputStream is = new FileInputStream(tmp); OutputStream os = cr.openOutputStream(target, "wt")) {
+            try (InputStream is = new FileInputStream(src);
+                 OutputStream os = ctx.getContentResolver().openOutputStream(target, "wt")) {
                 if (os == null) return -1;
                 byte[] buf = new byte[65536];
                 int n;
@@ -508,13 +1027,30 @@ public class PoolSyncManager {
             File dest = new File(getDefaultPoolDir(), destRel);
             File parent = dest.getParentFile();
             if (parent != null && !parent.exists()) parent.mkdirs();
-            try (InputStream is = new FileInputStream(tmp); OutputStream os = new FileOutputStream(dest)) {
-                byte[] buf = new byte[65536];
-                int n;
-                while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+            if (dest.exists()) dest.delete();
+            if (!src.renameTo(dest)) {
+                try (InputStream is = new FileInputStream(src); FileOutputStream os = new FileOutputStream(dest)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+                }
             }
             return dest.lastModified();
         }
+    }
+
+    private static void saveResumeSidecar(File sidecar, String targetSha, long totalSize, Set<Integer> done) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("targetSha", targetSha);
+            obj.put("totalSize", totalSize);
+            JSONArray arr = new JSONArray();
+            for (Integer idx : done) arr.put(idx);
+            obj.put("done", arr);
+            try (FileOutputStream fos = new FileOutputStream(sidecar)) {
+                fos.write(obj.toString().getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {}
     }
 
     public void permanentDeleteFile(String rawRelPath) {
@@ -522,6 +1058,7 @@ public class PoolSyncManager {
         if (rel == null) return;
         permanentDeleteLocalOnly(rel);
         long now = System.currentTimeMillis();
+        currentRev += 1;
         PoolEntry e = entries.get(rel);
         if (e == null) {
             e = new PoolEntry();
@@ -532,6 +1069,8 @@ public class PoolSyncManager {
         e.permanentDelete = true;
         e.deletedAt = now;
         e.updatedAt = now;
+        e.rev = currentRev;
+        e.chunks = null;
         e.originDeviceId = config.getDeviceId();
         e.originName = config.getDeviceName();
         entries.put(rel, e);
@@ -671,15 +1210,60 @@ public class PoolSyncManager {
         return TransferClient.bytesToHex(md.digest());
     }
 
+    private static String sha256Bytes(byte[] data) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        return TransferClient.bytesToHex(md.digest(data));
+    }
+
+    private static void skipFully(InputStream is, long bytes) throws Exception {
+        long rem = bytes;
+        byte[] buf = new byte[65536];
+        while (rem > 0) {
+            long s = is.skip(rem);
+            if (s > 0) rem -= s;
+            else {
+                int r = is.read(buf, 0, (int) Math.min(buf.length, rem));
+                if (r <= 0) break;
+                rem -= r;
+            }
+        }
+    }
+
+    private static byte[] readExactBytes(InputStream is, int length) throws Exception {
+        byte[] out = new byte[length];
+        int pos = 0;
+        while (pos < length) {
+            int n = is.read(out, pos, length - pos);
+            if (n <= 0) break;
+            pos += n;
+        }
+        return pos == length ? out : Arrays.copyOf(out, pos);
+    }
+
+    private static String readAllUtf8(InputStream is, int maxBytes) throws Exception {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int total = 0;
+        try (InputStream in = is) {
+            int n;
+            while ((n = in.read(buf)) > 0 && total < maxBytes) {
+                int take = Math.min(n, maxBytes - total);
+                bos.write(buf, 0, take);
+                total += take;
+            }
+        }
+        return bos.toString("UTF-8");
+    }
+
     private static JSONObject getJson(String url, SSLContext sc, String token, String deviceId) throws Exception {
-        HttpsURLConnection conn = openConn(url, "GET", sc, 5000);
+        HttpsURLConnection conn = openConn(url, "GET", sc, 15000);
         conn.setRequestProperty("Authorization", "Bearer " + token);
         conn.setRequestProperty("X-Device-Id", deviceId);
         try {
             int code = conn.getResponseCode();
             if (code != 200) throw new Exception("HTTP " + code);
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
+            byte[] buf = new byte[8192];
             int n;
             try (InputStream is = conn.getInputStream()) {
                 while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
@@ -715,27 +1299,44 @@ public class PoolSyncManager {
 
     private void loadState() {
         if (!stateFile.exists()) return;
-        try (FileInputStream fis = new FileInputStream(stateFile)) {
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = fis.read(buf)) > 0) bos.write(buf, 0, n);
-            JSONObject obj = new JSONObject(bos.toString("UTF-8"));
-            Iterator<String> it = obj.keys();
+        try {
+            JSONObject root = new JSONObject(readAllUtf8(new FileInputStream(stateFile), 16 * 1024 * 1024));
+            JSONObject entriesObj;
+            if (root.optInt("version", 1) == 2 && root.has("entries")) {
+                sessionId = root.optString("sessionId", UUID.randomUUID().toString());
+                currentRev = root.optLong("currentRev", 0);
+                entriesObj = root.getJSONObject("entries");
+            } else {
+                entriesObj = root;
+            }
+            Iterator<String> it = entriesObj.keys();
             while (it.hasNext()) {
                 String k = it.next();
-                JSONObject o = obj.getJSONObject(k);
+                JSONObject o = entriesObj.getJSONObject(k);
                 PoolEntry e = new PoolEntry();
                 e.relPath = o.optString("relPath", k);
                 e.sha256 = o.optString("sha256", "");
+                e.baseSha256 = o.optString("baseSha256", "");
                 e.size = o.optLong("size", 0);
                 e.mtimeMs = o.optLong("mtimeMs", 0);
                 e.updatedAt = o.optLong("updatedAt", 0);
+                e.rev = o.optLong("rev", 0);
+                if (e.rev <= 0) { currentRev += 1; e.rev = currentRev; }
+                else if (e.rev > currentRev) currentRev = e.rev;
                 e.originDeviceId = o.optString("originDeviceId", "");
                 e.originName = o.optString("originName", "");
                 e.deleted = o.optBoolean("deleted", false);
                 e.permanentDelete = o.optBoolean("permanentDelete", false);
                 e.deletedAt = o.optLong("deletedAt", 0);
+                JSONArray cArr = o.optJSONArray("chunks");
+                if (cArr != null && cArr.length() > 0) {
+                    List<FastCdc.Chunk> list = new ArrayList<>();
+                    for (int i = 0; i < cArr.length(); i++) {
+                        JSONObject co = cArr.getJSONObject(i);
+                        list.add(new FastCdc.Chunk(co.getLong("o"), co.getInt("l"), co.getString("h")));
+                    }
+                    e.chunks = list;
+                }
                 entries.put(e.relPath, e);
             }
         } catch (Exception ignored) {}
@@ -743,23 +1344,41 @@ public class PoolSyncManager {
 
     private synchronized void saveState() {
         try {
-            JSONObject obj = new JSONObject();
+            JSONObject entriesObj = new JSONObject();
             for (PoolEntry e : entries.values()) {
                 JSONObject o = new JSONObject();
                 o.put("relPath", e.relPath);
                 o.put("sha256", e.sha256 == null ? "" : e.sha256);
+                o.put("baseSha256", e.baseSha256 == null ? "" : e.baseSha256);
                 o.put("size", e.size);
                 o.put("mtimeMs", e.mtimeMs);
                 o.put("updatedAt", e.updatedAt);
+                o.put("rev", e.rev);
                 o.put("originDeviceId", e.originDeviceId == null ? "" : e.originDeviceId);
                 o.put("originName", e.originName == null ? "" : e.originName);
                 o.put("deleted", e.deleted);
                 o.put("permanentDelete", e.permanentDelete);
                 o.put("deletedAt", e.deletedAt);
-                obj.put(e.relPath, o);
+                if (e.chunks != null && !e.chunks.isEmpty()) {
+                    JSONArray cArr = new JSONArray();
+                    for (FastCdc.Chunk c : e.chunks) {
+                        JSONObject co = new JSONObject();
+                        co.put("o", c.offset);
+                        co.put("l", c.length);
+                        co.put("h", c.sha256);
+                        cArr.put(co);
+                    }
+                    o.put("chunks", cArr);
+                }
+                entriesObj.put(e.relPath, o);
             }
+            JSONObject root = new JSONObject();
+            root.put("version", 2);
+            root.put("sessionId", sessionId);
+            root.put("currentRev", currentRev);
+            root.put("entries", entriesObj);
             try (FileOutputStream fos = new FileOutputStream(stateFile)) {
-                fos.write(obj.toString().getBytes(StandardCharsets.UTF_8));
+                fos.write(root.toString().getBytes(StandardCharsets.UTF_8));
             }
         } catch (Exception ignored) {}
     }

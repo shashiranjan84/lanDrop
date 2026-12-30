@@ -6,6 +6,7 @@ const fs = require('fs');
 const https = require('https');
 const path = require('path');
 const { httpsJsonRequest } = require('./client');
+const { CHUNK_THRESHOLD, hashAndChunkFile } = require('./fastcdc');
 
 const IGNORED_NAMES = new Set([
   '.DS_Store',
@@ -14,12 +15,13 @@ const IGNORED_NAMES = new Set([
   '.pool-trash',
   '.git',
   '.svn',
+  '.landropignore',
 ]);
 
 function isIgnoredSegment(name) {
   if (!name) return true;
   if (IGNORED_NAMES.has(name)) return true;
-  if (name.startsWith('.landrop-tmp-')) return true;
+  if (name.startsWith('.landrop-tmp-') || name.startsWith('.landrop-part-')) return true;
   if (name.endsWith('.tmp') || name.endsWith('.part') || name.endsWith('.crdownload')) return true;
   return false;
 }
@@ -44,6 +46,55 @@ function resolveSafePoolPath(poolFolder, relPath) {
   return { clean, full };
 }
 
+function globToRegex(pattern) {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]');
+  return new RegExp(`^${escaped}$`);
+}
+
+function loadIgnoreMatcher(poolFolder) {
+  const ignorePath = path.join(poolFolder, '.landropignore');
+  if (!fs.existsSync(ignorePath)) return () => false;
+  let raw = '';
+  try {
+    raw = fs.readFileSync(ignorePath, 'utf8');
+  } catch {
+    return () => false;
+  }
+  const rules = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const dirOnly = trimmed.endsWith('/');
+    const clean = trimmed.replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!clean) continue;
+    const hasSlash = clean.includes('/');
+    rules.push({
+      dirOnly,
+      hasSlash,
+      regex: globToRegex(clean),
+      prefix: `${clean}/`,
+    });
+  }
+  if (!rules.length) return () => false;
+
+  return (relPath, isDir = false) => {
+    const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    const segments = norm.split('/').filter(Boolean);
+    for (const r of rules) {
+      if (r.hasSlash) {
+        if (r.regex.test(norm) || norm.startsWith(r.prefix)) return true;
+      } else {
+        for (let i = 0; i < segments.length; i++) {
+          const segIsDir = i < segments.length - 1 || isDir;
+          if (r.dirOnly && !segIsDir) continue;
+          if (r.regex.test(segments[i])) return true;
+        }
+      }
+    }
+    return false;
+  };
+}
+
 function sha256File(filePath) {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
@@ -52,6 +103,28 @@ function sha256File(filePath) {
     stream.on('end', () => resolve(hash.digest('hex')));
     stream.on('error', reject);
   });
+}
+
+function sha256Buffer(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function readRangeFromFd(fd, offset, length) {
+  const buf = Buffer.allocUnsafe(length);
+  let total = 0;
+  while (total < length) {
+    const n = fs.readSync(fd, buf, total, length - total, offset + total);
+    if (n <= 0) break;
+    total += n;
+  }
+  return total === length ? buf : buf.subarray(0, total);
+}
+
+function writeAtOffsetFd(fd, offset, buf) {
+  let written = 0;
+  while (written < buf.length) {
+    written += fs.writeSync(fd, buf, written, buf.length - written, offset + written);
+  }
 }
 
 function formatFingerprint(fp256) {
@@ -74,22 +147,49 @@ class PoolSyncManager extends EventEmitter {
     this.configStore = configStore;
     this.discovery = discovery;
     this.statePath = path.join(configStore.dataDir, 'pool-state.json');
-    this.entries = this._loadState(); // { [relPath]: entry }
-    this.peerStatuses = new Map();    // deviceId -> { deviceId, name, platform, host, status, lastSyncAt, error }
+    const loaded = this._loadState();
+    this.sessionId = loaded.sessionId;
+    this.currentRev = loaded.currentRev;
+    this.entries = loaded.entries; // { [relPath]: entry }
+    this.peerStatuses = new Map(); // deviceId -> { deviceId, name, platform, host, status, lastSyncAt, error }
+    this.peerCursors = new Map();  // deviceId -> { sessionId, rev, lastNotifiedLocalRev }
+    this.activeTransfer = null;    // { relPath, peerName, transferredBytes, reusedBytes, totalBytes, mode, resumed }
+    this.lastSyncStats = { bytesTransferred: 0, bytesReused: 0, chunksDownloaded: 0, chunksReused: 0 };
     this.watcher = null;
     this.pollTimer = null;
     this.watchDebounce = null;
     this.syncInFlight = false;
+    this.inFlightPromise = null;
+    this.pendingSync = false;
+    this.pendingNotify = false;
     this.suppressWatchUntil = 0;
   }
 
   _loadState() {
-    if (!fs.existsSync(this.statePath)) return {};
+    const fallback = { sessionId: crypto.randomUUID(), currentRev: 0, entries: {} };
+    if (!fs.existsSync(this.statePath)) return fallback;
     try {
       const parsed = JSON.parse(fs.readFileSync(this.statePath, 'utf8'));
-      return parsed && typeof parsed === 'object' ? parsed : {};
+      if (!parsed || typeof parsed !== 'object') return fallback;
+      // v2 envelope format: { version: 2, sessionId, currentRev, entries }
+      if (parsed.version === 2 && parsed.entries && typeof parsed.entries === 'object') {
+        return {
+          sessionId: parsed.sessionId || crypto.randomUUID(),
+          currentRev: Number(parsed.currentRev) || 0,
+          entries: parsed.entries,
+        };
+      }
+      // Migrate legacy v1 flat map seamlessly
+      let maxRev = 0;
+      for (const e of Object.values(parsed)) {
+        if (e && typeof e === 'object') {
+          if (!e.rev) e.rev = ++maxRev;
+          else maxRev = Math.max(maxRev, Number(e.rev) || 0);
+        }
+      }
+      return { sessionId: crypto.randomUUID(), currentRev: maxRev, entries: parsed };
     } catch {
-      return {};
+      return fallback;
     }
   }
 
@@ -97,7 +197,13 @@ class PoolSyncManager extends EventEmitter {
     try {
       fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
       const tmp = `${this.statePath}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.entries, null, 2), { mode: 0o600 });
+      const payload = {
+        version: 2,
+        sessionId: this.sessionId,
+        currentRev: this.currentRev,
+        entries: this.entries,
+      };
+      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), { mode: 0o600 });
       fs.renameSync(tmp, this.statePath);
     } catch {
       // ignore write errors
@@ -106,6 +212,7 @@ class PoolSyncManager extends EventEmitter {
 
   start() {
     this._setupWatcher();
+    this._cleanupStalePartials();
     this.pollTimer = setInterval(() => {
       if (this.configStore.getAll().poolSyncEnabled) {
         this.syncNow().catch(() => {});
@@ -123,6 +230,7 @@ class PoolSyncManager extends EventEmitter {
   }
 
   onConfigChanged() {
+    this.peerCursors.clear();
     this._setupWatcher();
     if (this.configStore.getAll().poolSyncEnabled) {
       this.syncNow().catch(() => {});
@@ -162,12 +270,39 @@ class PoolSyncManager extends EventEmitter {
     }
   }
 
+  _cleanupStalePartials(maxAgeMs = 24 * 60 * 60 * 1000) {
+    const poolFolder = this.configStore.getAll().poolFolder;
+    if (!poolFolder || !fs.existsSync(poolFolder)) return;
+    const cutoff = Date.now() - maxAgeMs;
+    const walk = (dir) => {
+      let dirents = [];
+      try {
+        dirents = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const d of dirents) {
+        const full = path.join(dir, d.name);
+        if (d.isDirectory()) {
+          if (d.name === '.pool-trash' || d.name === '.git') continue;
+          walk(full);
+        } else if (d.name.startsWith('.landrop-part-') || d.name.startsWith('.landrop-tmp-pool-')) {
+          try {
+            if (fs.statSync(full).mtimeMs < cutoff) fs.unlinkSync(full);
+          } catch {}
+        }
+      }
+    };
+    walk(poolFolder);
+  }
+
   async scanLocal() {
     const cfg = this.configStore.getAll();
     const poolFolder = cfg.poolFolder;
     if (!poolFolder) return false;
     fs.mkdirSync(poolFolder, { recursive: true });
 
+    const isUserIgnored = loadIgnoreMatcher(poolFolder);
     const seen = new Set();
     let changed = false;
 
@@ -183,8 +318,10 @@ class PoolSyncManager extends EventEmitter {
         const full = path.join(dir, d.name);
         const rel = prefix ? `${prefix}/${d.name}` : d.name;
         if (d.isDirectory()) {
+          if (isUserIgnored(rel, true)) continue;
           await walk(full, rel);
         } else if (d.isFile()) {
+          if (isUserIgnored(rel, false)) continue;
           seen.add(rel);
           let stat;
           try {
@@ -193,29 +330,42 @@ class PoolSyncManager extends EventEmitter {
             continue;
           }
           const existing = this.entries[rel];
+          const isRacyRecent = Math.abs(Date.now() - stat.mtimeMs) < 1500;
           if (
             existing &&
             !existing.deleted &&
+            !isRacyRecent &&
             existing.size === stat.size &&
-            Math.abs(existing.mtimeMs - stat.mtimeMs) < 5
+            Math.abs(existing.mtimeMs - stat.mtimeMs) < 1 &&
+            (stat.size < CHUNK_THRESHOLD || Array.isArray(existing.chunks))
           ) {
             continue;
           }
-          const hash = await sha256File(full);
-          if (existing && !existing.deleted && existing.sha256 === hash) {
+          const hashed = await hashAndChunkFile(full);
+          if (existing && !existing.deleted && existing.sha256 === hashed.sha256) {
             existing.size = stat.size;
             existing.mtimeMs = stat.mtimeMs;
+            if (hashed.chunks && !existing.chunks) {
+              existing.chunks = hashed.chunks;
+              changed = true;
+            }
             continue;
           }
           const now = Date.now();
+          // Record the exact previous SHA-256 we edited from so ANY peer holding that hash updates in place!
+          const prevSha = existing && !existing.deleted && existing.sha256 ? existing.sha256 : '';
+          this.currentRev += 1;
           this.entries[rel] = {
             relPath: rel,
-            sha256: hash,
+            sha256: hashed.sha256,
+            baseSha256: prevSha,
             size: stat.size,
             mtimeMs: stat.mtimeMs,
             updatedAt: now,
+            rev: this.currentRev,
             originDeviceId: cfg.deviceId,
             originName: cfg.deviceName,
+            chunks: hashed.chunks,
             deleted: false,
             deletedAt: 0,
           };
@@ -230,9 +380,14 @@ class PoolSyncManager extends EventEmitter {
     const now = Date.now();
     for (const [rel, entry] of Object.entries(this.entries)) {
       if (!entry.deleted && !seen.has(rel)) {
+        // Don't propagate tombstones for files that are now matched by .landropignore
+        if (isUserIgnored(rel, false)) continue;
+        this.currentRev += 1;
         entry.deleted = true;
         entry.deletedAt = now;
         entry.updatedAt = now;
+        entry.rev = this.currentRev;
+        entry.chunks = null;
         entry.originDeviceId = cfg.deviceId;
         entry.originName = cfg.deviceName;
         changed = true;
@@ -246,16 +401,96 @@ class PoolSyncManager extends EventEmitter {
     return changed;
   }
 
-  getManifestPayload() {
+  getManifestPayload({ sinceRev = 0, sessionId = '' } = {}) {
     const cfg = this.configStore.getAll();
     if (!cfg.poolSyncEnabled) {
-      return { enabled: false, deviceId: cfg.deviceId, deviceName: cfg.deviceName, files: [] };
+      return {
+        enabled: false,
+        protocolVersion: 2,
+        sessionId: this.sessionId,
+        rev: this.currentRev,
+        incremental: false,
+        deviceId: cfg.deviceId,
+        deviceName: cfg.deviceName,
+        files: [],
+      };
     }
+
+    const useIncremental =
+      Boolean(sessionId) &&
+      sessionId === this.sessionId &&
+      Number.isFinite(sinceRev) &&
+      sinceRev > 0 &&
+      sinceRev <= this.currentRev;
+
+    const all = Object.values(this.entries);
+    const selected = useIncremental ? all.filter((e) => (Number(e.rev) || 0) > sinceRev) : all;
+
+    // Strip chunk arrays from manifest so even 10,000+ file manifests stay compact;
+    // clients fetch /api/pool/chunks only for large files that actually need transfer.
+    const compactFiles = selected.map((e) => ({
+      relPath: e.relPath,
+      sha256: e.sha256 || '',
+      baseSha256: e.baseSha256 || '',
+      size: e.size || 0,
+      mtimeMs: e.mtimeMs || 0,
+      updatedAt: e.updatedAt || 0,
+      rev: e.rev || 0,
+      originDeviceId: e.originDeviceId || '',
+      originName: e.originName || '',
+      deleted: Boolean(e.deleted),
+      permanentDelete: Boolean(e.permanentDelete),
+      deletedAt: e.deletedAt || 0,
+      hasChunks: Boolean(!e.deleted && Array.isArray(e.chunks) && e.chunks.length > 0),
+    }));
+
     return {
       enabled: true,
+      protocolVersion: 2,
+      sessionId: this.sessionId,
+      rev: this.currentRev,
+      incremental: useIncremental,
       deviceId: cfg.deviceId,
       deviceName: cfg.deviceName,
-      files: Object.values(this.entries),
+      files: compactFiles,
+    };
+  }
+
+  async getFileChunksPayload(relPath) {
+    const cfg = this.configStore.getAll();
+    if (!cfg.poolSyncEnabled || !cfg.poolFolder) return null;
+    const resolved = resolveSafePoolPath(cfg.poolFolder, relPath);
+    if (!resolved || !fs.existsSync(resolved.full)) return null;
+    const stat = fs.statSync(resolved.full);
+    if (!stat.isFile()) return null;
+
+    const existing = this.entries[resolved.clean];
+    if (
+      existing &&
+      !existing.deleted &&
+      Array.isArray(existing.chunks) &&
+      existing.chunks.length > 0 &&
+      existing.size === stat.size &&
+      Math.abs(existing.mtimeMs - stat.mtimeMs) < 5
+    ) {
+      return {
+        relPath: resolved.clean,
+        sha256: existing.sha256,
+        size: existing.size,
+        chunks: existing.chunks,
+      };
+    }
+
+    const hashed = await hashAndChunkFile(resolved.full, { forceChunks: true });
+    if (existing && !existing.deleted && existing.sha256 === hashed.sha256) {
+      existing.chunks = hashed.chunks;
+      this._saveState();
+    }
+    return {
+      relPath: resolved.clean,
+      sha256: hashed.sha256,
+      size: hashed.size,
+      chunks: hashed.chunks || [],
     };
   }
 
@@ -279,7 +514,15 @@ class PoolSyncManager extends EventEmitter {
     const cfg = this.configStore.getAll();
     const activeFiles = Object.values(this.entries)
       .filter((e) => !e.deleted)
-      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .map((e) => ({
+        relPath: e.relPath,
+        sha256: e.sha256,
+        size: e.size,
+        updatedAt: e.updatedAt,
+        originName: e.originName,
+        hasChunks: Boolean(Array.isArray(e.chunks) && e.chunks.length > 0),
+      }));
     return {
       enabled: Boolean(cfg.poolSyncEnabled),
       poolFolder: cfg.poolFolder,
@@ -288,6 +531,7 @@ class PoolSyncManager extends EventEmitter {
       totalBytes: activeFiles.reduce((sum, f) => sum + (f.size || 0), 0),
       peerStatuses: Array.from(this.peerStatuses.values()),
       syncing: this.syncInFlight,
+      activeTransfer: this.activeTransfer,
     };
   }
 
@@ -299,7 +543,7 @@ class PoolSyncManager extends EventEmitter {
     const cfg = this.configStore.getAll();
     if (!cfg.poolFolder) throw new Error('Pool folder not configured');
     fs.mkdirSync(cfg.poolFolder, { recursive: true });
-    this.suppressWatchUntil = Date.now() + 1500;
+    this.suppressWatchUntil = Date.now() + 2000;
 
     for (const src of filePaths || []) {
       if (!fs.existsSync(src)) continue;
@@ -308,9 +552,10 @@ class PoolSyncManager extends EventEmitter {
       if (isIgnoredSegment(base)) continue;
       const dest = path.join(cfg.poolFolder, base);
       if (stat.isFile()) {
-        fs.copyFileSync(src, dest);
+        // Async copy so dropping multi-GB files never freezes the Electron UI
+        await fs.promises.copyFile(src, dest);
       } else if (stat.isDirectory()) {
-        fs.cpSync(src, dest, { recursive: true });
+        await fs.promises.cp(src, dest, { recursive: true });
       }
     }
     await this.scanLocal();
@@ -333,6 +578,7 @@ class PoolSyncManager extends EventEmitter {
       // ignore
     }
     const now = Date.now();
+    this.currentRev += 1;
     const existing = this.entries[resolved.clean] || {
       relPath: resolved.clean,
       sha256: '',
@@ -345,6 +591,8 @@ class PoolSyncManager extends EventEmitter {
       permanentDelete: true,
       deletedAt: now,
       updatedAt: now,
+      rev: this.currentRev,
+      chunks: null,
       originDeviceId: cfg.deviceId,
       originName: cfg.deviceName,
     };
@@ -364,7 +612,7 @@ class PoolSyncManager extends EventEmitter {
     try {
       fs.renameSync(resolved.full, trashDest);
     } catch {
-      fs.copyFileSync(resolved.full, trashDest);
+      await fs.promises.copyFile(resolved.full, trashDest);
       fs.unlinkSync(resolved.full);
     }
   }
@@ -372,22 +620,46 @@ class PoolSyncManager extends EventEmitter {
   async syncNow({ notifyPeers = false } = {}) {
     const cfg = this.configStore.getAll();
     if (!cfg.poolSyncEnabled) return this.getUiState();
-    if (this.syncInFlight) return this.getUiState();
-
-    this.syncInFlight = true;
-    this._emitState();
-    try {
-      const localChanged = await this.scanLocal();
-      const peers = this.discovery ? this.discovery.listPeers() : [];
-      const excluded = new Set(cfg.poolExcludedPeers || []);
-
-      const eligible = peers.filter((p) => p.trusted && !excluded.has(p.deviceId));
-      await Promise.all(eligible.map((peer) => this._syncWithPeer(peer, notifyPeers || localChanged)));
-    } finally {
-      this.syncInFlight = false;
-      this._emitState();
+    if (this.syncInFlight && this.inFlightPromise) {
+      this.pendingSync = true;
+      if (notifyPeers) this.pendingNotify = true;
+      await this.inFlightPromise;
+      return this.getUiState();
     }
-    return this.getUiState();
+
+    const runLoop = async (initialNotify) => {
+      let wantNotify = initialNotify;
+      this.syncInFlight = true;
+      this.lastSyncStats = { bytesTransferred: 0, bytesReused: 0, chunksDownloaded: 0, chunksReused: 0 };
+      this._emitState();
+      try {
+        while (true) {
+          this.pendingSync = false;
+          this.pendingNotify = false;
+          const curCfg = this.configStore.getAll();
+          if (!curCfg.poolSyncEnabled) break;
+
+          const localChanged = await this.scanLocal();
+          const peers = this.discovery ? this.discovery.listPeers() : [];
+          const excluded = new Set(curCfg.poolExcludedPeers || []);
+
+          const eligible = peers.filter((p) => p.trusted && !excluded.has(p.deviceId));
+          await Promise.all(eligible.map((peer) => this._syncWithPeer(peer, wantNotify || localChanged)));
+
+          if (!this.pendingSync) break;
+          wantNotify = this.pendingNotify;
+        }
+      } finally {
+        this.activeTransfer = null;
+        this.syncInFlight = false;
+        this.inFlightPromise = null;
+        this._emitState();
+      }
+      return this.getUiState();
+    };
+
+    this.inFlightPromise = runLoop(notifyPeers);
+    return await this.inFlightPromise;
   }
 
   async _syncWithPeer(peer, notifyAfter = false) {
@@ -400,6 +672,12 @@ class PoolSyncManager extends EventEmitter {
       'X-Device-Id': cfg.deviceId,
     };
 
+    const cursor = this.peerCursors.get(peer.deviceId) || null;
+    const manifestQuery =
+      cursor && cursor.sessionId && cursor.rev > 0
+        ? `?sinceRev=${encodeURIComponent(cursor.rev)}&sessionId=${encodeURIComponent(cursor.sessionId)}`
+        : '';
+
     const candidates = Array.from(new Set([peer.verifiedHost, peer.host, ...(peer.hosts || [])].filter(Boolean)));
     let activeHost = candidates[0];
     let manifestData = null;
@@ -410,10 +688,10 @@ class PoolSyncManager extends EventEmitter {
           host,
           port: peer.port,
           method: 'GET',
-          reqPath: '/api/pool/manifest',
+          reqPath: `/api/pool/manifest${manifestQuery}`,
           headers: authHeaders,
           expectedFingerprint: trusted.fingerprint || null,
-          timeoutMs: 5000,
+          timeoutMs: 8000,
         });
         activeHost = host;
         manifestData = res.data;
@@ -468,12 +746,21 @@ class PoolSyncManager extends EventEmitter {
     });
     this._emitState();
 
+    const isUserIgnored = loadIgnoreMatcher(cfg.poolFolder);
     let pulledOrDeleted = false;
+    let allRemoteApplied = true;
     const remoteFiles = Array.isArray(manifestData.files) ? manifestData.files : [];
 
-    for (const remote of remoteFiles) {
+    // Small-files-first queue: apply deletes first, then smallest files -> largest files
+    // so notes/docs sync instantly even while a multi-GB file is queued behind them!
+    const orderedRemote = [...remoteFiles].sort((a, b) => {
+      if (Boolean(a.deleted) !== Boolean(b.deleted)) return a.deleted ? -1 : 1;
+      return (Number(a.size) || 0) - (Number(b.size) || 0);
+    });
+
+    for (const remote of orderedRemote) {
       const cleanRel = normalizeRelPath(remote.relPath);
-      if (!cleanRel) continue;
+      if (!cleanRel || isUserIgnored(cleanRel, false)) continue;
       const local = this.entries[cleanRel];
 
       // 1. Delete propagation (permanent if clicked Delete in UI, else safe move to .pool-trash)
@@ -488,12 +775,15 @@ class PoolSyncManager extends EventEmitter {
           } else {
             await this.safeTrashLocalFile(cleanRel);
           }
+          this.currentRev += 1;
           this.entries[cleanRel] = {
             ...local,
             deleted: true,
             permanentDelete: Boolean(remote.permanentDelete),
             deletedAt: remote.deletedAt || remote.updatedAt || Date.now(),
             updatedAt: remote.updatedAt || Date.now(),
+            rev: this.currentRev,
+            chunks: null,
           };
           pulledOrDeleted = true;
         }
@@ -510,70 +800,110 @@ class PoolSyncManager extends EventEmitter {
         continue;
       }
 
-      // 4. New file, or same-origin update, or conflict!
-      const isConflict =
+      // 4. Causal ancestor check (baseSha256):
+      //    - If WE edited remote's exact current version (local.baseSha256 === remote.sha256), skip pull (remote should pull from us!)
+      //    - If REMOTE edited our exact current version (remote.baseSha256 === local.sha256), update cleanly IN PLACE from ANY machine!
+      //    - Backwards-compatible fallback: same originDeviceId + newer timestamp also updates in place.
+      //    - Otherwise (both machines edited independently), preserve both via (conflict - peer) copy.
+      if (local && !local.deleted && local.baseSha256 && local.baseSha256 === remote.sha256) {
+        continue;
+      }
+
+      const isDirectDescendant = Boolean(
+        local && !local.deleted && remote.baseSha256 && remote.baseSha256 === local.sha256
+      );
+      const isSameOriginUpdate = Boolean(
         local &&
-        !local.deleted &&
-        local.sha256 !== remote.sha256 &&
-        local.originDeviceId &&
-        remote.originDeviceId &&
-        local.originDeviceId !== remote.originDeviceId;
+          !local.deleted &&
+          local.originDeviceId &&
+          remote.originDeviceId &&
+          local.originDeviceId === remote.originDeviceId
+      );
+      const isConflict = Boolean(
+        local &&
+          !local.deleted &&
+          local.sha256 !== remote.sha256 &&
+          !isDirectDescendant &&
+          !isSameOriginUpdate
+      );
 
       if (isConflict) {
         const conflictRel = makeConflictRelPath(cleanRel, remote.originName || peer.name);
         const existingConflict = this.entries[conflictRel];
         if (!existingConflict || existingConflict.sha256 !== remote.sha256) {
-          const saved = await this._downloadPoolFile({
+          const saved = await this._pullFileSmart({
             host: activeHost,
             port: peer.port,
+            peerName: peer.name,
+            remote,
             remoteRelPath: cleanRel,
             destRelPath: conflictRel,
-            expectedSha256: remote.sha256,
+            localBasisEntry: local,
             authHeaders,
             expectedFingerprint: trusted.fingerprint || null,
           });
           if (saved) {
+            this.currentRev += 1;
             this.entries[conflictRel] = {
               relPath: conflictRel,
               sha256: saved.sha256,
+              baseSha256: '',
               size: saved.size,
               mtimeMs: saved.mtimeMs,
               updatedAt: remote.updatedAt || Date.now(),
+              rev: this.currentRev,
               originDeviceId: remote.originDeviceId || peer.deviceId,
               originName: remote.originName || peer.name,
+              chunks: saved.chunks || null,
               deleted: false,
               deletedAt: 0,
             };
             pulledOrDeleted = true;
+          } else {
+            allRemoteApplied = false;
           }
         }
         continue;
       }
 
-      // Normal pull (new file or newer update)
-      if (!local || local.deleted || (remote.updatedAt || 0) >= (local.updatedAt || 0)) {
-        const saved = await this._downloadPoolFile({
+      // Normal pull: new file, direct causal descendant (baseSha256 match), or newer same-origin update
+      const shouldPull =
+        !local ||
+        local.deleted ||
+        isDirectDescendant ||
+        (remote.updatedAt || 0) >= (local.updatedAt || 0);
+
+      if (shouldPull) {
+        const saved = await this._pullFileSmart({
           host: activeHost,
           port: peer.port,
+          peerName: peer.name,
+          remote,
           remoteRelPath: cleanRel,
           destRelPath: cleanRel,
-          expectedSha256: remote.sha256,
+          localBasisEntry: local && !local.deleted ? local : null,
           authHeaders,
           expectedFingerprint: trusted.fingerprint || null,
         });
         if (saved) {
+          this.currentRev += 1;
           this.entries[cleanRel] = {
             relPath: cleanRel,
             sha256: saved.sha256,
+            baseSha256: remote.baseSha256 || '',
             size: saved.size,
             mtimeMs: saved.mtimeMs,
             updatedAt: remote.updatedAt || Date.now(),
+            rev: this.currentRev,
             originDeviceId: remote.originDeviceId || peer.deviceId,
             originName: remote.originName || peer.name,
+            chunks: saved.chunks || null,
             deleted: false,
             deletedAt: 0,
           };
           pulledOrDeleted = true;
+        } else {
+          allRemoteApplied = false;
         }
       }
     }
@@ -582,10 +912,20 @@ class PoolSyncManager extends EventEmitter {
       this._saveState();
     }
 
-    // Tell peer to pull our new files/tombstones if we have anything they don't
-    const remoteMap = new Map(remoteFiles.map((f) => [f.relPath, f]));
-    let peerNeedsPull = notifyAfter;
-    if (!peerNeedsPull) {
+    // Advance incremental cursor only when every remote file in this batch succeeded
+    const prevNotified = cursor ? cursor.lastNotifiedLocalRev || 0 : 0;
+    if (allRemoteApplied && manifestData.sessionId && typeof manifestData.rev === 'number') {
+      this.peerCursors.set(peer.deviceId, {
+        sessionId: manifestData.sessionId,
+        rev: manifestData.rev,
+        lastNotifiedLocalRev: prevNotified,
+      });
+    }
+
+    // Tell peer to pull our new/modified files or tombstones
+    let peerNeedsPull = notifyAfter || this.currentRev > prevNotified;
+    if (!peerNeedsPull && !manifestData.incremental) {
+      const remoteMap = new Map(remoteFiles.map((f) => [f.relPath, f]));
       for (const local of Object.values(this.entries)) {
         const rf = remoteMap.get(local.relPath);
         if (!rf && !local.deleted) {
@@ -596,7 +936,13 @@ class PoolSyncManager extends EventEmitter {
           peerNeedsPull = true;
           break;
         }
-        if (rf && !local.deleted && !rf.deleted && local.sha256 !== rf.sha256 && (local.updatedAt || 0) > (rf.updatedAt || 0)) {
+        if (
+          rf &&
+          !local.deleted &&
+          !rf.deleted &&
+          local.sha256 !== rf.sha256 &&
+          (local.baseSha256 === rf.sha256 || (local.updatedAt || 0) > (rf.updatedAt || 0))
+        ) {
           peerNeedsPull = true;
           break;
         }
@@ -604,6 +950,10 @@ class PoolSyncManager extends EventEmitter {
     }
 
     if (peerNeedsPull) {
+      const updatedCursor = this.peerCursors.get(peer.deviceId) || { sessionId: '', rev: 0, lastNotifiedLocalRev: 0 };
+      updatedCursor.lastNotifiedLocalRev = this.currentRev;
+      this.peerCursors.set(peer.deviceId, updatedCursor);
+
       httpsJsonRequest({
         host: activeHost,
         port: peer.port,
@@ -621,18 +971,365 @@ class PoolSyncManager extends EventEmitter {
       name: peer.name,
       platform: peer.platform,
       host: activeHost,
-      status: 'synced',
+      status: allRemoteApplied ? 'synced' : 'syncing',
       lastSyncAt: Date.now(),
     });
   }
 
-  _downloadPoolFile({ host, port, remoteRelPath, destRelPath, expectedSha256, authHeaders, expectedFingerprint }) {
+  async _pullFileSmart({
+    host,
+    port,
+    peerName,
+    remote,
+    remoteRelPath,
+    destRelPath,
+    localBasisEntry,
+    authHeaders,
+    expectedFingerprint,
+  }) {
+    const useDelta = Boolean(remote && remote.hasChunks && (Number(remote.size) || 0) >= CHUNK_THRESHOLD);
+    if (useDelta) {
+      const deltaRes = await this._downloadPoolFileDelta({
+        host,
+        port,
+        peerName,
+        remoteRelPath,
+        destRelPath,
+        expectedSha256: remote.sha256,
+        totalSize: Number(remote.size) || 0,
+        localBasisEntry,
+        authHeaders,
+        expectedFingerprint,
+      });
+      if (deltaRes) return deltaRes;
+      // If chunk endpoint isn't supported (404), fall back cleanly to full download
+      return null;
+    }
+
+    return await this._downloadPoolFileFull({
+      host,
+      port,
+      peerName,
+      remoteRelPath,
+      destRelPath,
+      expectedSha256: remote.sha256,
+      totalSize: Number(remote.size) || 0,
+      authHeaders,
+      expectedFingerprint,
+    });
+  }
+
+  async _downloadPoolFileDelta({
+    host,
+    port,
+    peerName,
+    remoteRelPath,
+    destRelPath,
+    expectedSha256,
+    totalSize,
+    localBasisEntry,
+    authHeaders,
+    expectedFingerprint,
+  }) {
+    const cfg = this.configStore.getAll();
+    const resolved = resolveSafePoolPath(cfg.poolFolder, destRelPath);
+    if (!resolved) return null;
+
+    // 1. Fetch remote FastCDC chunk map
+    let chunkMeta;
+    try {
+      const res = await httpsJsonRequest({
+        host,
+        port,
+        method: 'GET',
+        reqPath: `/api/pool/chunks?path=${encodeURIComponent(remoteRelPath)}`,
+        headers: authHeaders,
+        expectedFingerprint,
+        timeoutMs: 15000,
+      });
+      chunkMeta = res.data;
+    } catch {
+      return null;
+    }
+
+    const remoteChunks = Array.isArray(chunkMeta && chunkMeta.chunks) ? chunkMeta.chunks : [];
+    const targetSha = (chunkMeta && chunkMeta.sha256) || expectedSha256 || '';
+    const targetSize = Number((chunkMeta && chunkMeta.size) || totalSize || 0);
+    if (!remoteChunks.length || !targetSha) {
+      return await this._downloadPoolFileFull({
+        host,
+        port,
+        peerName,
+        remoteRelPath,
+        destRelPath,
+        expectedSha256: targetSha,
+        totalSize: targetSize,
+        authHeaders,
+        expectedFingerprint,
+      });
+    }
+
+    // 2. Build local reusable chunk index from existing basis file (if updating/replacing a file!)
+    const localChunkIndex = new Map(); // sha256 -> { offset, length }
+    let basisPath = null;
+    if (localBasisEntry) {
+      const basisResolved = resolveSafePoolPath(cfg.poolFolder, localBasisEntry.relPath || destRelPath);
+      if (basisResolved && fs.existsSync(basisResolved.full)) {
+        basisPath = basisResolved.full;
+        let basisChunks = Array.isArray(localBasisEntry.chunks) ? localBasisEntry.chunks : null;
+        if (!basisChunks) {
+          try {
+            const h = await hashAndChunkFile(basisPath, { forceChunks: true });
+            basisChunks = h.chunks || [];
+          } catch {
+            basisChunks = [];
+          }
+        }
+        for (const c of basisChunks) {
+          if (c && c.h && !localChunkIndex.has(c.h)) {
+            localChunkIndex.set(c.h, { o: c.o, l: c.l });
+          }
+        }
+      }
+    }
+
+    // 3. Prepare resumable staging file + sidecar bitmap keyed by target SHA-256
+    fs.mkdirSync(path.dirname(resolved.full), { recursive: true });
+    const tag = targetSha.slice(0, 16);
+    const partPath = path.join(path.dirname(resolved.full), `.landrop-part-${tag}`);
+    const stateSidecar = `${partPath}.json`;
+
+    let doneSet = new Set();
+    let resumed = false;
+    if (fs.existsSync(partPath) && fs.existsSync(stateSidecar)) {
+      try {
+        const prev = JSON.parse(fs.readFileSync(stateSidecar, 'utf8'));
+        if (prev && prev.targetSha === targetSha && prev.totalSize === targetSize && Array.isArray(prev.done)) {
+          doneSet = new Set(prev.done);
+          resumed = doneSet.size > 0;
+        }
+      } catch {}
+    }
+
+    const saveResumeState = () => {
+      try {
+        fs.writeFileSync(
+          stateSidecar,
+          JSON.stringify({ targetSha, totalSize: targetSize, done: Array.from(doneSet) }),
+          { mode: 0o600 }
+        );
+      } catch {}
+    };
+
+    const partFd = fs.openSync(partPath, fs.existsSync(partPath) ? 'r+' : 'w+');
+    let basisFd = null;
+    if (basisPath) {
+      try {
+        basisFd = fs.openSync(basisPath, 'r');
+      } catch {
+        basisFd = null;
+      }
+    }
+
+    let transferredBytes = 0;
+    let reusedBytes = 0;
+    let lastUiEmit = 0;
+    const emitProgress = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastUiEmit < 120) return;
+      lastUiEmit = now;
+      this.activeTransfer = {
+        relPath: destRelPath,
+        peerName,
+        transferredBytes,
+        reusedBytes,
+        totalBytes: targetSize,
+        mode: 'delta',
+        resumed,
+      };
+      this._emitState();
+    };
+
+    // Count already-resumed chunks up front
+    for (let i = 0; i < remoteChunks.length; i++) {
+      if (doneSet.has(i)) {
+        reusedBytes += remoteChunks[i].l;
+      }
+    }
+    emitProgress(true);
+
+    try {
+      for (let i = 0; i < remoteChunks.length; i++) {
+        const rc = remoteChunks[i];
+        if (doneSet.has(i)) {
+          // Verify resumed chunk on disk is intact before trusting it
+          const existingBuf = readRangeFromFd(partFd, rc.o, rc.l);
+          if (existingBuf.length === rc.l && sha256Buffer(existingBuf) === rc.h) {
+            this.lastSyncStats.bytesReused += rc.l;
+            this.lastSyncStats.chunksReused += 1;
+            continue;
+          }
+          doneSet.delete(i);
+          reusedBytes = Math.max(0, reusedBytes - rc.l);
+        }
+
+        // Try reusing matching chunk from local existing file (0 network bytes!)
+        let chunkBuf = null;
+        if (basisFd !== null && localChunkIndex.has(rc.h)) {
+          const hit = localChunkIndex.get(rc.h);
+          if (hit.l === rc.l) {
+            const candidate = readRangeFromFd(basisFd, hit.o, hit.l);
+            if (candidate.length === rc.l && sha256Buffer(candidate) === rc.h) {
+              chunkBuf = candidate;
+              reusedBytes += rc.l;
+              this.lastSyncStats.bytesReused += rc.l;
+              this.lastSyncStats.chunksReused += 1;
+            }
+          }
+        }
+
+        // Otherwise fetch just this byte range over TLS (up to 3 attempts with per-chunk 30s idle timeout)
+        if (!chunkBuf) {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const fetched = await this._fetchFileRange({
+              host,
+              port,
+              remoteRelPath,
+              start: rc.o,
+              end: rc.o + rc.l - 1,
+              authHeaders,
+              expectedFingerprint,
+            });
+            if (fetched && fetched.length === rc.l && sha256Buffer(fetched) === rc.h) {
+              chunkBuf = fetched;
+              transferredBytes += rc.l;
+              this.lastSyncStats.bytesTransferred += rc.l;
+              this.lastSyncStats.chunksDownloaded += 1;
+              break;
+            }
+          }
+          if (!chunkBuf) {
+            // Leave staging file + resume sidecar intact so next sync resumes from here!
+            saveResumeState();
+            return null;
+          }
+        }
+
+        writeAtOffsetFd(partFd, rc.o, chunkBuf);
+        doneSet.add(i);
+        saveResumeState();
+        emitProgress(false);
+      }
+
+      fs.ftruncateSync(partFd, targetSize);
+      fs.fsyncSync(partFd);
+    } finally {
+      try { fs.closeSync(partFd); } catch {}
+      if (basisFd !== null) {
+        try { fs.closeSync(basisFd); } catch {}
+      }
+    }
+
+    // Final full-file SHA-256 verification before atomic swap
+    const finalSha = await sha256File(partPath);
+    if (finalSha.toLowerCase() !== targetSha.toLowerCase()) {
+      try { fs.unlinkSync(partPath); } catch {}
+      try { fs.unlinkSync(stateSidecar); } catch {}
+      return null;
+    }
+
+    this.suppressWatchUntil = Date.now() + 1500;
+    try {
+      fs.renameSync(partPath, resolved.full);
+      try { fs.unlinkSync(stateSidecar); } catch {}
+      const stat = fs.statSync(resolved.full);
+      emitProgress(true);
+      return {
+        sha256: finalSha,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        chunks: remoteChunks,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  _fetchFileRange({ host, port, remoteRelPath, start, end, authHeaders, expectedFingerprint }) {
+    return new Promise((resolve) => {
+      const req = https.request(
+        {
+          hostname: host,
+          port,
+          path: `/api/pool/file?path=${encodeURIComponent(remoteRelPath)}`,
+          method: 'GET',
+          headers: {
+            ...authHeaders,
+            Range: `bytes=${start}-${end}`,
+          },
+          rejectUnauthorized: false,
+          minVersion: 'TLSv1.2',
+          timeout: 30000,
+        },
+        (res) => {
+          const peerCert =
+            res.socket && typeof res.socket.getPeerCertificate === 'function'
+              ? res.socket.getPeerCertificate(true)
+              : null;
+          const actualFp = peerCert && peerCert.fingerprint256 ? formatFingerprint(peerCert.fingerprint256) : '';
+          if (expectedFingerprint && actualFp && expectedFingerprint !== actualFp) {
+            req.destroy();
+            return resolve(null);
+          }
+          if (res.statusCode !== 206 && res.statusCode !== 200) {
+            res.resume();
+            return resolve(null);
+          }
+
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            const buf = Buffer.concat(chunks);
+            if (res.statusCode === 200) {
+              // Peer didn't honor Range (older server): slice requested window
+              resolve(buf.subarray(start, end + 1));
+            } else {
+              resolve(buf);
+            }
+          });
+          res.on('error', () => resolve(null));
+        }
+      );
+
+      req.on('timeout', () => {
+        req.destroy();
+        resolve(null);
+      });
+      req.on('error', () => resolve(null));
+      req.end();
+    });
+  }
+
+  _downloadPoolFileFull({
+    host,
+    port,
+    peerName,
+    remoteRelPath,
+    destRelPath,
+    expectedSha256,
+    totalSize,
+    authHeaders,
+    expectedFingerprint,
+  }) {
     const cfg = this.configStore.getAll();
     const resolved = resolveSafePoolPath(cfg.poolFolder, destRelPath);
     if (!resolved) return Promise.resolve(null);
 
     fs.mkdirSync(path.dirname(resolved.full), { recursive: true });
-    const tmpPath = path.join(path.dirname(resolved.full), `.landrop-tmp-pool-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+    const tmpPath = path.join(
+      path.dirname(resolved.full),
+      `.landrop-tmp-pool-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    );
 
     return new Promise((resolve) => {
       const cleanup = () => {
@@ -674,10 +1371,25 @@ class PoolSyncManager extends EventEmitter {
           const ws = fs.createWriteStream(tmpPath);
           const hash = crypto.createHash('sha256');
           let size = 0;
+          let lastEmit = 0;
 
           res.on('data', (chunk) => {
             size += chunk.length;
             hash.update(chunk);
+            const now = Date.now();
+            if (totalSize >= 256 * 1024 && now - lastEmit > 150) {
+              lastEmit = now;
+              this.activeTransfer = {
+                relPath: destRelPath,
+                peerName,
+                transferredBytes: size,
+                reusedBytes: 0,
+                totalBytes: totalSize || size,
+                mode: 'full',
+                resumed: false,
+              };
+              this._emitState();
+            }
           });
           res.pipe(ws);
 
@@ -685,17 +1397,24 @@ class PoolSyncManager extends EventEmitter {
             cleanup();
             resolve(null);
           });
-          ws.on('finish', () => {
+          ws.on('finish', async () => {
             const actualSha = hash.digest('hex');
             if (expectedSha256 && expectedSha256.toLowerCase() !== actualSha.toLowerCase()) {
               cleanup();
               return resolve(null);
             }
+            this.lastSyncStats.bytesTransferred += size;
             this.suppressWatchUntil = Date.now() + 1500;
             try {
               fs.renameSync(tmpPath, resolved.full);
               const stat = fs.statSync(resolved.full);
-              resolve({ sha256: actualSha, size, mtimeMs: stat.mtimeMs });
+              let chunks = null;
+              if (stat.size >= CHUNK_THRESHOLD) {
+                try {
+                  chunks = (await hashAndChunkFile(resolved.full)).chunks;
+                } catch {}
+              }
+              resolve({ sha256: actualSha, size, mtimeMs: stat.mtimeMs, chunks });
             } catch {
               cleanup();
               resolve(null);
@@ -722,4 +1441,5 @@ module.exports = {
   PoolSyncManager,
   normalizeRelPath,
   resolveSafePoolPath,
+  loadIgnoreMatcher,
 };

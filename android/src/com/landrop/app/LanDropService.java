@@ -312,7 +312,12 @@ public class LanDropService extends Service {
             }
 
             if ("GET".equals(method) && "/api/pool/manifest".equals(path)) {
-                handlePoolManifest(out, headers);
+                handlePoolManifest(out, headers, query);
+                return;
+            }
+
+            if ("GET".equals(method) && "/api/pool/chunks".equals(path)) {
+                handlePoolChunks(out, headers, query);
                 return;
             }
 
@@ -379,7 +384,7 @@ public class LanDropService extends Service {
         writeJson(out, 200, resp);
     }
 
-    private void handlePoolManifest(OutputStream out, Map<String, String> headers) throws Exception {
+    private void handlePoolManifest(OutputStream out, Map<String, String> headers, String query) throws Exception {
         if (authenticate(headers) == null) {
             writeJson(out, 401, new JSONObject().put("error", "Unauthorized"));
             return;
@@ -388,7 +393,43 @@ public class LanDropService extends Service {
             writeJson(out, 200, new JSONObject().put("enabled", false).put("files", new JSONArray()));
             return;
         }
-        writeJson(out, 200, poolSync.buildManifestJson());
+        long sinceRev = 0;
+        String sessionId = "";
+        if (query != null && !query.isEmpty()) {
+            for (String kv : query.split("&")) {
+                if (kv.startsWith("sinceRev=")) {
+                    try { sinceRev = Long.parseLong(java.net.URLDecoder.decode(kv.substring(9), "UTF-8")); } catch (Exception ignored) {}
+                } else if (kv.startsWith("sessionId=")) {
+                    sessionId = java.net.URLDecoder.decode(kv.substring(10), "UTF-8");
+                }
+            }
+        }
+        writeJson(out, 200, poolSync.buildManifestJson(sinceRev, sessionId));
+    }
+
+    private void handlePoolChunks(OutputStream out, Map<String, String> headers, String query) throws Exception {
+        if (authenticate(headers) == null) {
+            writeJson(out, 401, new JSONObject().put("error", "Unauthorized"));
+            return;
+        }
+        String relPath = "";
+        if (query != null) {
+            for (String kv : query.split("&")) {
+                if (kv.startsWith("path=")) {
+                    relPath = java.net.URLDecoder.decode(kv.substring(5), "UTF-8");
+                }
+            }
+        }
+        if (poolSync == null || relPath.isEmpty()) {
+            writeJson(out, 404, new JSONObject().put("error", "Not found"));
+            return;
+        }
+        JSONObject payload = poolSync.buildChunksJson(relPath);
+        if (payload == null) {
+            writeJson(out, 404, new JSONObject().put("error", "Pool file not found"));
+            return;
+        }
+        writeJson(out, 200, payload);
     }
 
     private void handlePoolFile(OutputStream out, Map<String, String> headers, String query) throws Exception {
@@ -411,18 +452,77 @@ public class LanDropService extends Service {
             writeJson(out, 404, new JSONObject().put("error", "Pool file not found"));
             return;
         }
+
+        // Parse optional HTTP Range: bytes=start-end for FastCDC delta & resumable transfers
+        long start = 0;
+        long end = target.size > 0 ? target.size - 1 : -1;
+        boolean isRange = false;
+        String rangeHdr = headers.get("range");
+        if (rangeHdr != null && rangeHdr.toLowerCase(Locale.US).startsWith("bytes=") && target.size > 0) {
+            String spec = rangeHdr.substring(6).trim();
+            int dash = spec.indexOf('-');
+            if (dash > 0) {
+                try {
+                    long rs = Long.parseLong(spec.substring(0, dash).trim());
+                    String endPart = spec.substring(dash + 1).trim();
+                    long re = endPart.isEmpty() ? (target.size - 1) : Math.min(Long.parseLong(endPart), target.size - 1);
+                    if (rs >= 0 && rs <= re && rs < target.size) {
+                        start = rs;
+                        end = re;
+                        isRange = true;
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+
         try (InputStream is = target.in) {
             StringBuilder hdr = new StringBuilder();
-            hdr.append("HTTP/1.1 200 OK\r\n");
-            hdr.append("Content-Type: application/octet-stream\r\n");
-            if (target.size >= 0) hdr.append("Content-Length: ").append(target.size).append("\r\n");
-            if (target.sha256 != null && !target.sha256.isEmpty()) hdr.append("X-File-Sha256: ").append(target.sha256).append("\r\n");
-            hdr.append("Connection: close\r\n\r\n");
-            out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = is.read(buf)) > 0) out.write(buf, 0, n);
-            out.flush();
+            if (isRange) {
+                long len = end - start + 1;
+                hdr.append("HTTP/1.1 206 Partial Content\r\n");
+                hdr.append("Content-Type: application/octet-stream\r\n");
+                hdr.append("Accept-Ranges: bytes\r\n");
+                hdr.append("Content-Range: bytes ").append(start).append("-").append(end).append("/").append(target.size).append("\r\n");
+                hdr.append("Content-Length: ").append(len).append("\r\n");
+                if (target.sha256 != null && !target.sha256.isEmpty()) hdr.append("X-File-Sha256: ").append(target.sha256).append("\r\n");
+                hdr.append("Connection: close\r\n\r\n");
+                out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+
+                // Skip to start offset reliably
+                long toSkip = start;
+                byte[] skipBuf = new byte[65536];
+                while (toSkip > 0) {
+                    long skipped = is.skip(toSkip);
+                    if (skipped > 0) {
+                        toSkip -= skipped;
+                    } else {
+                        int r = is.read(skipBuf, 0, (int) Math.min(skipBuf.length, toSkip));
+                        if (r <= 0) break;
+                        toSkip -= r;
+                    }
+                }
+                long remaining = len;
+                byte[] buf = new byte[65536];
+                while (remaining > 0) {
+                    int n = is.read(buf, 0, (int) Math.min(buf.length, remaining));
+                    if (n <= 0) break;
+                    out.write(buf, 0, n);
+                    remaining -= n;
+                }
+                out.flush();
+            } else {
+                hdr.append("HTTP/1.1 200 OK\r\n");
+                hdr.append("Content-Type: application/octet-stream\r\n");
+                hdr.append("Accept-Ranges: bytes\r\n");
+                if (target.size >= 0) hdr.append("Content-Length: ").append(target.size).append("\r\n");
+                if (target.sha256 != null && !target.sha256.isEmpty()) hdr.append("X-File-Sha256: ").append(target.sha256).append("\r\n");
+                hdr.append("Connection: close\r\n\r\n");
+                out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = is.read(buf)) > 0) out.write(buf, 0, n);
+                out.flush();
+            }
         }
     }
 

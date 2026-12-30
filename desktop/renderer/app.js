@@ -524,6 +524,32 @@ function renderPool() {
     }
   }
 
+  // Live Pool Delta/Resume Transfer Progress Banner
+  const activeEl = $('pool-active-transfer');
+  if (activeEl) {
+    const t = pool.activeTransfer;
+    if (t && t.relPath) {
+      const doneBytes = (t.transferredBytes || 0) + (t.reusedBytes || 0);
+      const total = Math.max(1, t.totalBytes || doneBytes);
+      const pct = Math.min(100, Math.round((doneBytes / total) * 100));
+      const reusedPct = t.reusedBytes > 0 ? Math.round((t.reusedBytes / total) * 100) : 0;
+      const modeLabel = t.resumed ? 'Resumed Delta' : t.mode === 'delta' ? 'FastCDC Delta' : 'Streaming';
+      activeEl.classList.remove('hidden');
+      activeEl.innerHTML = `
+        <div class="transfer-top">
+          <div>
+            <strong>↻ ${escapeHtml(t.relPath)}</strong>
+            <span class="peer-sub"> · from ${escapeHtml(t.peerName || 'peer')} · ${modeLabel}</span>
+          </div>
+          <span class="peer-sub">${formatBytes(doneBytes)} / ${formatBytes(total)} (${pct}%${reusedPct > 0 ? ` · ${reusedPct}% reused` : ''})</span>
+        </div>
+        <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+      `;
+    } else {
+      activeEl.classList.add('hidden');
+    }
+  }
+
   // Pool Files list
   const filesEl = $('pool-files-list');
   if (!pool.files.length) {
@@ -911,10 +937,14 @@ async function init() {
     if (nameInput.readOnly) return;
     const name = nameInput.value.trim();
     if (!name) return;
-    await window.landrop.updateSettings({ deviceName: name });
-    if (state.config) state.config.deviceName = name;
-    setDeviceNameMode('saved');
-    showToast(`Renamed device to "${name}"`);
+    try {
+      await window.landrop.updateSettings({ deviceName: name });
+      if (state.config) state.config.deviceName = name;
+      setDeviceNameMode('saved');
+      showToast(`Renamed device to "${name}"`);
+    } catch (err) {
+      showToast(`Failed to rename: ${err?.message || err}`);
+    }
   };
 
   btnEditName.addEventListener('click', () => setDeviceNameMode('edit'));
