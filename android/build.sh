@@ -34,8 +34,8 @@ echo "3. Linking AndroidManifest into base APK..."
   --manifest "$DIR/AndroidManifest.xml" \
   --min-sdk-version 26 \
   --target-sdk-version 34 \
-  --version-code 6 \
-  --version-name 3.0.0
+  --version-code 7 \
+  --version-name 3.1.0
 
 echo "4. Adding classes.dex to APK..."
 (cd "$BUILD_DIR/dex" && zip -q "$BUILD_DIR/unaligned.apk" classes.dex)
@@ -60,7 +60,7 @@ echo "7. Signing APK..."
   --ks "$KEYSTORE" \
   --ks-pass pass:landrop123 \
   --key-pass pass:landrop123 \
-  --out "$OUT_DIR/lanDrop-v3.0.0.apk" \
+  --out "$OUT_DIR/lanDrop-v3.1.0.apk" \
   "$BUILD_DIR/aligned.apk"
 
-echo "Built APK: $OUT_DIR/lanDrop-v3.0.0.apk"
+echo "Built APK: $OUT_DIR/lanDrop-v3.1.0.apk"

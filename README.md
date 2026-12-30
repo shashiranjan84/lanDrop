@@ -6,21 +6,37 @@ Cross-platform encrypted **file transfer**, **Multiple Named Sync Pools (FastCDC
 
 ## Screenshots
 
-### Drop & Send (Device Tags, Drop-on-Group Pills & Parallel Transfers)
+### Drop & Send — macOS Sequoia Layout (Vibrancy Sidebar, `#tag` Groups & AirDrop-Style Tiles)
 ![lanDrop Drop and Send with Device Tags](docs/screenshots/drop-and-send.png)
 
-### Multiple Named Sync Pools (Tag-Scoped Pools, 1-Click Join & FastCDC Delta Progress)
+### Multiple Named Sync Pools — Finder-Style File Table, 1-Click Join & FastCDC Delta Progress
 ![lanDrop Multi-Pool Folder Sync](docs/screenshots/pool-sync.png)
+
+### Encrypted Password & Secret Sharing — Apple Passwords Master-Detail Split View
+![lanDrop Encrypted Secrets Vault](docs/screenshots/secrets-vault.png)
+
+### System Settings-Style Preferences (Identity, Tags, Bind Interface, Right-Click & Trusted Devices)
+![lanDrop Sequoia Settings](docs/screenshots/settings-sequoia.png)
 
 ### Direct Right-Click & Windows "Send to" (Send to `#tag` Groups or Devices Without Switching Windows)
 ![lanDrop Right-Click and Send To](docs/screenshots/right-click-send.png)
 
-### Encrypted Password & Secret Sharing (Tag Group Targeting, RAM-Only + Native OS Auth)
-![lanDrop Encrypted Secrets Vault](docs/screenshots/secrets-vault.png)
-
 ---
 
-## What's New in v3.0.0 — Device Tags & Multi-Pool Sync
+## What's New in v3.1.0 — macOS Sequoia Desktop & Android 4-Tab Redesign
+
+- **macOS Sequoia Native Desktop Layout** (`.dmg`, `.exe`, `.AppImage`):
+  - Full-height translucent macOS vibrancy sidebar (`titleBarStyle: 'hiddenInset'`, traffic lights inset) paired with a unified 48px toolbar.
+  - **Finder-Style Sidebar**: Your **Sync Pools** (`+` modal to create new pools) and colored **`#tag` Groups** live right in the sidebar — click a tag to filter/select, or **drop files straight onto a sidebar `#tag`**.
+  - **AirDrop-Inspired Drop & Send**: Clean device tiles, refined drop well, and hairline-divided recent transfers list.
+  - **Finder-Style Sync Pools Table**: Columnar file list (`Name | Origin | Size | Actions`), live FastCDC delta progress row, and 1-click Peer Pool Join.
+  - **Apple Passwords-Style Secrets Vault**: Master-detail split view with RAM-only secrets on the left and Touch ID / OS Auth reveal, copy, burn, or `+ New Secret` composer on the right.
+  - **System Settings-Style Preferences**: Centered inset grouped rows with native green toggles + a clean **Pairing PIN & iPhone Portal** sheet modal accessible from the sidebar footer.
+- **Android 4-Tab Bottom Navigation Redesign** (`.apk`):
+  - Replaces the single long vertical scroll page with a clean sticky top bar (with 1-tap **Pairing PIN** dialog) and **4 dedicated tabs**: **Drop**, **Pools**, **Secrets**, and **Settings**.
+  - Collapsible `+ Add IP`, horizontally scrollable `#tag` group & Pool switcher pills, live 1-second Secrets countdown, and Trusted Devices revoke management in Settings.
+
+## Device Tags & Multi-Pool Sync (Introduced in v3.0.0)
 
 ### 1. Device Tags (Groups)
 Organize your machines with flexible tags (e.g. `#work`, `#personal`, `#phones`, `#studio`) and use them everywhere:
@@ -128,7 +144,7 @@ cd android
 chmod +x build.sh
 ./build.sh
 ```
-The signed APK is output to `android/dist/lanDrop-v3.0.0.apk`.
+The signed APK is output to `android/dist/lanDrop-v3.1.0.apk`.
 
 ---
 

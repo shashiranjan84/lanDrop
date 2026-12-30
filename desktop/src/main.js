@@ -171,13 +171,22 @@ async function startServices() {
 }
 
 function createWindow() {
+  const isMac = process.platform === 'darwin';
   mainWindow = new BrowserWindow({
-    width: 1080,
+    width: 1120,
     height: 760,
-    minWidth: 820,
+    minWidth: 840,
     minHeight: 620,
-    title: 'lanDrop — Encrypted Local & VPN File Transfer',
-    backgroundColor: '#0b0f17',
+    title: 'lanDrop',
+    backgroundColor: isMac ? '#00000000' : '#13161c',
+    ...(isMac
+      ? {
+          titleBarStyle: 'hiddenInset',
+          trafficLightPosition: { x: 16, y: 16 },
+          vibrancy: 'sidebar',
+          visualEffectState: 'active',
+        }
+      : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -200,6 +209,7 @@ function registerIpc() {
     const cfg = configStore.getAll();
     return {
       config: cfg,
+      platform: process.platform,
       port: activePort,
       bindAddress: activeBindAddress,
       fingerprint: certInfo.fingerprint,

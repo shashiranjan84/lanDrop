@@ -3,372 +3,563 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>lanDrop — Encrypted Local &amp; VPN File Transfer</title>
+  <title>lanDrop — Encrypted LAN &amp; VPN File Transfer</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Sidebar: Device Identity, Drop Folder, Pairing PIN, Trusted Devices -->
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-icon">lD</div>
-        <div>
-          <h1>lanDrop</h1>
-          <span class="badge-tls">TLS 1.3 Encrypted</span>
+  <div class="seq-shell">
+    <!-- ================= SEQUOIA FULL-HEIGHT VIBRANCY SIDEBAR ================= -->
+    <aside class="seq-sidebar">
+      <div class="seq-sidebar-top">
+        <!-- Traffic light drag spacer on macOS; brand header on Win/Linux -->
+        <div class="seq-titlebar-drag">
+          <div class="seq-brand-row">
+            <span class="seq-brand-badge">lD</span>
+            <span class="seq-brand-name">lanDrop</span>
+          </div>
+          <span class="seq-tls-dot" title="TLS 1.3 Encrypted">●</span>
         </div>
+
+        <nav class="seq-nav-scroll">
+          <!-- Section: Transfer -->
+          <div class="seq-nav-group">
+            <div class="seq-nav-heading">Transfer</div>
+            <button id="nav-drop" class="seq-nav-item active" data-view="drop">
+              <span class="seq-nav-left">
+                <span class="seq-nav-icon">◎</span>
+                <span>Drop &amp; Send</span>
+              </span>
+              <span id="nav-badge-peers" class="seq-nav-count">0</span>
+            </button>
+            <button id="nav-secrets" class="seq-nav-item" data-view="secrets">
+              <span class="seq-nav-left">
+                <span class="seq-nav-icon">⌘</span>
+                <span>Secrets Vault</span>
+              </span>
+              <span id="nav-badge-secrets" class="seq-nav-count">0</span>
+            </button>
+          </div>
+
+          <!-- Section: Sync Pools (Finder Favorites style) -->
+          <div class="seq-nav-group">
+            <div class="seq-nav-heading-row">
+              <span class="seq-nav-heading">Sync Pools</span>
+              <button id="btn-sb-new-pool" class="seq-nav-plus" title="Create Sync Pool">+</button>
+            </div>
+            <div id="sb-pools-list" class="seq-nav-list"></div>
+          </div>
+
+          <!-- Section: Device Groups (Finder Colored Tag Dots) -->
+          <div id="sb-groups-section" class="seq-nav-group hidden">
+            <div class="seq-nav-heading">Groups</div>
+            <div id="sb-tags-list" class="seq-nav-list"></div>
+          </div>
+        </nav>
       </div>
 
-      <!-- This Device -->
-      <section class="card">
-        <div class="card-header">
-          <h2>This Device</h2>
-          <button id="btn-refresh" class="btn-icon" title="Refresh network &amp; peers">↻</button>
-        </div>
-        <div class="field-row">
-          <input id="device-name" type="text" placeholder="Device name" readonly />
-          <button id="btn-save-name" class="btn-secondary btn-sm hidden" title="Save device name">Save</button>
-          <button id="btn-edit-name" class="btn-secondary btn-sm btn-icon-sq" title="Edit device name">✎</button>
-        </div>
-        <div class="tags-box">
-          <span class="label">Device Tags <small style="opacity:0.7">(groups)</small></span>
-          <div id="self-tags-list" class="tag-chips"></div>
-          <div class="field-row" style="margin-bottom:0">
-            <input id="self-tag-input" type="text" placeholder="Add tag (e.g. work, studio)..." />
-            <button id="btn-add-self-tag" class="btn-secondary btn-sm">+ Add</button>
+      <!-- Pinned Sidebar Footer: Settings + Compact Device & PIN Trigger -->
+      <div class="seq-sidebar-footer">
+        <button id="nav-settings" class="seq-nav-item" data-view="settings">
+          <span class="seq-nav-left">
+            <span class="seq-nav-icon">⚙</span>
+            <span>Settings</span>
+          </span>
+          <span id="nav-settings-dot" class="seq-status-dot on"></span>
+        </button>
+
+        <div class="seq-device-pill">
+          <div class="seq-device-meta">
+            <strong id="sb-device-name">lanDrop</strong>
+            <small id="sb-device-ip">TLS 1.3 · :53317</small>
           </div>
+          <button id="btn-open-pin-sheet" class="seq-pin-trigger" title="Show 6-digit Pairing PIN &amp; iPhone Web Portal">PIN</button>
         </div>
-        <div class="bind-box">
-          <label for="bind-interface" class="label">Bind Interface</label>
-          <select id="bind-interface"></select>
-        </div>
-        <div id="network-addresses" class="address-list"></div>
-        <div class="fingerprint-box">
-          <span class="label">TLS Fingerprint</span>
-          <code id="device-fingerprint" class="mono-sm">Loading...</code>
-        </div>
-      </section>
-
-      <!-- Drop Folder -->
-      <section class="card">
-        <div class="card-header">
-          <h2>Drop Folder</h2>
-          <button id="btn-open-folder" class="btn-link">Open</button>
-        </div>
-        <p class="hint">All received files are saved here automatically.</p>
-        <div id="drop-folder-path" class="path-box" title="">—</div>
-        <button id="btn-choose-folder" class="btn-secondary btn-full">Change Drop Folder</button>
-        <label class="toggle-row">
-          <input id="toggle-auto-accept" type="checkbox" checked />
-          <span>Auto-save incoming files</span>
-        </label>
-      </section>
-
-      <!-- Pairing PIN -->
-      <section class="card pin-card">
-        <div class="card-header">
-          <h2>Pairing PIN</h2>
-          <button id="btn-regen-pin" class="btn-link">New PIN</button>
-        </div>
-        <p class="hint">Enter this on another device to pair once over TLS.</p>
-        <div id="pairing-pin" class="pin-display">------</div>
-      </section>
-
-      <!-- Trusted Devices -->
-      <section class="card trusted-card">
-        <div class="card-header">
-          <h2>Trusted Devices</h2>
-          <span id="trusted-count" class="pill">0</span>
-        </div>
-        <div id="trusted-list" class="trusted-list">
-          <div class="empty-sm">No paired devices yet</div>
-        </div>
-      </section>
-
-      <!-- OS Right-Click Integration -->
-      <section id="os-integration-card" class="card hidden">
-        <div class="card-header">
-          <h2>Right-Click Menu</h2>
-          <span id="ctx-menu-status" class="pill">Off</span>
-        </div>
-        <p id="ctx-menu-hint" class="hint">Add "Send via lanDrop" to Finder Quick Actions.</p>
-        <button id="btn-toggle-ctx-menu" class="btn-secondary btn-full">Enable Right-Click Menu</button>
-      </section>
+      </div>
     </aside>
 
-    <!-- Main Area: Mode Switcher, Drop & Send, Pool Sync -->
-    <main class="main-panel">
-      <!-- Top Bar: Mode Tabs + Add Tailscale / Manual Peer -->
-      <header class="topbar">
-        <div class="mode-tabs">
-          <button id="tab-btn-drop" class="mode-tab active">Drop &amp; Send</button>
-          <button id="tab-btn-pool" class="mode-tab">Pool Sync <span id="pool-tab-badge" class="tab-badge">OFF</span></button>
-          <button id="tab-btn-secrets" class="mode-tab">Secrets <span id="secrets-tab-badge" class="tab-badge">0</span></button>
+    <!-- ================= RIGHT WORKSPACE: UNIFIED TOOLBAR + VIEWS ================= -->
+    <div class="seq-main-shell">
+      <!-- Unified 48px Sequoia Toolbar -->
+      <header class="seq-toolbar">
+        <div class="seq-toolbar-title-wrap">
+          <h1 id="tb-title" class="seq-toolbar-title">Drop &amp; Send</h1>
+          <span id="tb-subtitle" class="seq-toolbar-sub">Scanning LAN &amp; Tailscale VPN…</span>
         </div>
-        <div class="add-peer-form">
-          <input id="manual-host" type="text" placeholder="Tailscale IP or LAN IP (e.g. 100.64.x.y or 192.168.1.50)" />
-          <input id="manual-port" type="number" value="53317" class="port-input" title="Port" />
-          <button id="btn-add-peer" class="btn-primary">+ Add Peer</button>
+
+        <div class="seq-toolbar-actions">
+          <!-- Contextual toolbar buttons per view -->
+          <div id="tb-actions-drop" class="seq-tb-group">
+            <button id="btn-toggle-add-peer" class="seq-btn-subtle">+ Add Peer</button>
+            <button id="btn-refresh-top" class="seq-btn-icon" title="Refresh network &amp; peers">↻</button>
+          </div>
+
+          <div id="tb-actions-pool" class="seq-tb-group hidden">
+            <button id="btn-discover-pools" class="seq-btn-subtle" title="Scan paired peers for sync pools">Scan Peer Pools</button>
+            <button id="btn-pool-sync-now" class="seq-btn-subtle">↻ Sync Now</button>
+            <button id="btn-pool-add-files" class="seq-btn-primary">+ Add Files</button>
+          </div>
+
+          <div id="tb-actions-secrets" class="seq-tb-group hidden">
+            <span id="clipboard-status" class="seq-toolbar-sub"></span>
+            <button id="btn-new-secret" class="seq-btn-primary">+ New Secret</button>
+          </div>
+
+          <div id="tb-actions-settings" class="seq-tb-group hidden">
+            <button id="btn-refresh-settings" class="seq-btn-subtle">↻ Refresh Network</button>
+          </div>
         </div>
       </header>
 
-      <!-- TAB 1: DROP & SEND -->
-      <div id="tab-panel-drop" class="tab-panel">
+      <!-- Workspace Body -->
+      <main class="seq-workspace">
 
-      <!-- Incoming Approval Banner (only shown when Auto-save is OFF) -->
-      <div id="incoming-requests" class="incoming-requests"></div>
-
-      <!-- Queued Files Banner (shown when launched via Finder Quick Action / Explorer Right-Click) -->
-      <div id="queued-files-banner" class="queued-banner hidden">
-        <div class="queued-info">
-          <strong id="queued-title">⚡ Ready to Send (0 files)</strong>
-          <div id="queued-names" class="peer-sub"></div>
-        </div>
-        <div class="incoming-actions">
-          <button id="btn-clear-queue" class="btn-secondary btn-sm">Clear</button>
-          <button id="btn-send-queued" class="btn-primary btn-sm">Send to Selected →</button>
-        </div>
-      </div>
-
-      <!-- Peers Grid -->
-      <section class="section">
-        <div class="section-header">
-          <h2>Available Devices <span class="sub">(LAN &amp; Tailscale VPN)</span></h2>
-          <div class="section-actions">
-            <span id="selected-peer-indicator" class="selected-pill">Select one or more devices</span>
-            <button id="btn-select-all" class="btn-link">Select All Paired</button>
+        <!-- ==================== VIEW 1: DROP & SEND ==================== -->
+        <section id="view-drop" class="seq-view">
+          <!-- Collapsible Manual Tailscale / LAN Peer Bar -->
+          <div id="add-peer-bar" class="seq-inset-card seq-add-peer-bar hidden">
+            <input id="manual-host" type="text" placeholder="Tailscale IP (100.x.y.z) or LAN IP (192.168.1.50)" />
+            <input id="manual-port" type="number" value="53317" class="seq-port-input" title="Port" />
+            <button id="btn-add-peer" class="seq-btn-primary">Connect</button>
           </div>
-        </div>
-        <!-- Tag Group Filter & Direct Drop Bar -->
-        <div id="drop-tag-groups" class="tag-group-bar hidden"></div>
-        <div id="peers-grid" class="peers-grid">
-          <div class="empty-state">
-            Scanning local network for lanDrop devices…<br />
-            <span>On Tailscale / VPN? Enter the peer's <code>100.x.y.z</code> IP above.</span>
-          </div>
-        </div>
-      </section>
 
-      <!-- Drag & Drop Zone -->
-      <section id="drop-zone" class="drop-zone">
-        <div class="drop-zone-inner">
-          <div class="drop-icon">⬇</div>
-          <h3 id="drop-zone-title">Drag &amp; Drop files or folders here</h3>
-          <p id="drop-zone-subtitle">Select a paired device above, or drop files directly onto any device card.</p>
-          <button id="btn-pick-files" class="btn-primary">Choose Files to Send</button>
-        </div>
-      </section>
+          <!-- Incoming Approval Banners (when Auto-save is OFF) -->
+          <div id="incoming-requests" class="seq-stack-sm"></div>
 
-      <!-- Live Transfers & History -->
-      <section class="section transfers-section">
-        <div class="section-header">
-          <h2>Transfers</h2>
-          <button id="btn-clear-transfers" class="btn-link">Clear Completed</button>
-        </div>
-        <div id="transfers-list" class="transfers-list">
-          <div class="empty-sm">No transfers yet. Drop a file to start!</div>
-        </div>
-      </section>
-      </div> <!-- end tab-panel-drop -->
-
-      <!-- TAB 2: MULTI-POOL FOLDER SYNC -->
-      <div id="tab-panel-pool" class="tab-panel hidden">
-        <!-- Pool Switcher + New Pool Creator -->
-        <section class="card pool-switcher-card">
-          <div class="card-header" style="margin-bottom:6px">
-            <h2>My Sync Pools</h2>
-            <div style="display:flex; gap:6px;">
-              <button id="btn-discover-pools" class="btn-secondary btn-sm" title="Scan paired peers for pools">↻ Scan Peer Pools</button>
-              <button id="btn-new-pool-toggle" class="btn-primary btn-sm">+ New Pool</button>
+          <!-- Queued Files Banner (launched via Finder Quick Action / Explorer Right-Click) -->
+          <div id="queued-files-banner" class="seq-banner-accent hidden">
+            <div class="seq-banner-info">
+              <strong id="queued-title">⚡ Ready to Send (0 items)</strong>
+              <span id="queued-names" class="seq-muted-sm"></span>
+            </div>
+            <div class="seq-row-actions">
+              <button id="btn-clear-queue" class="seq-btn-subtle">Clear</button>
+              <button id="btn-send-queued" class="seq-btn-primary">Send to Selected →</button>
             </div>
           </div>
 
-          <div id="new-pool-form" class="new-pool-form hidden">
-            <div class="secret-form-grid">
-              <input id="new-pool-name" type="text" placeholder="Pool name (e.g. Work Docs, Family Photos)" />
-              <div style="display:flex; gap:6px;">
-                <input id="new-pool-folder" type="text" placeholder="Local folder (leave blank for default)" />
-                <button id="btn-new-pool-browse" class="btn-secondary btn-sm">Browse</button>
+          <!-- Tag Group Filter & Direct Drop Strip + Select All -->
+          <div class="seq-section">
+            <div class="seq-section-bar">
+              <div id="drop-tag-groups" class="seq-pill-strip"></div>
+              <div class="seq-section-right">
+                <span id="selected-peer-indicator" class="seq-muted-sm"></span>
+                <button id="btn-select-all" class="seq-link-btn">Select All Paired</button>
               </div>
             </div>
-            <div class="new-pool-scope-row">
-              <span class="label-sm">Sync scope:</span>
-              <label class="inline-opt"><input type="radio" name="np-mode" value="all" checked /> All Paired</label>
-              <label class="inline-opt"><input type="radio" name="np-mode" value="tags" /> Specific Tags</label>
-              <input id="new-pool-tags" type="text" placeholder="Tags comma-separated (e.g. work, studio)" class="hidden" style="flex:1; min-width:160px;" />
-            </div>
-            <div style="display:flex; justify-content:flex-end; gap:8px;">
-              <button id="btn-new-pool-cancel" class="btn-secondary btn-sm">Cancel</button>
-              <button id="btn-new-pool-create" class="btn-primary btn-sm">Create &amp; Enable Pool</button>
-            </div>
-          </div>
 
-          <div id="pool-pills-bar" class="pool-pills-bar"></div>
-        </section>
-
-        <!-- Active Pool Config Card -->
-        <section class="card pool-config-card">
-          <div class="pool-config-top">
-            <div>
-              <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px;">
-                <h2 id="active-pool-title" style="margin:0">Default Pool</h2>
-                <span id="active-pool-id-pill" class="pill">id: default</span>
-              </div>
-              <p class="hint" style="margin:0">
-                FastCDC delta sync &amp; automatic resume. Deletes safely move to <code>.pool-trash</code>; optional <code>.landropignore</code> skips files.
-              </p>
-            </div>
-            <div style="display:flex; align-items:center; gap:8px;">
-              <button id="btn-delete-pool" class="btn-danger hidden" title="Stop syncing and remove this pool config (files stay on disk)">Remove Pool</button>
-              <label class="pool-switch">
-                <input id="toggle-pool-sync" type="checkbox" />
-                <span id="pool-sync-label">Sync OFF</span>
-              </label>
-            </div>
-          </div>
-
-          <div class="pool-folder-row">
-            <div id="pool-folder-path" class="path-box" style="margin:0; flex:1">—</div>
-            <button id="btn-choose-pool-folder" class="btn-secondary btn-sm">Change Folder</button>
-            <button id="btn-open-pool-folder" class="btn-secondary btn-sm">Open</button>
-            <button id="btn-pool-sync-now" class="btn-primary btn-sm">↻ Sync Now</button>
-          </div>
-
-          <!-- Tag-Based Sync Scope -->
-          <div class="pool-scope-box">
-            <div class="pool-scope-head">
-              <span class="label-sm">SYNC SCOPE (BY DEVICE TAGS)</span>
-              <div class="scope-seg">
-                <button id="btn-scope-all" class="scope-btn active">All Paired</button>
-                <button id="btn-scope-tags" class="scope-btn">Specific Tags</button>
+            <!-- AirDrop-Style Device Tiles -->
+            <div id="peers-grid" class="seq-devices-grid">
+              <div class="seq-empty-box">
+                Scanning local network for lanDrop devices…<br />
+                <span>On Tailscale / VPN? Click <strong>+ Add Peer</strong> above and enter their <code>100.x.y.z</code> IP.</span>
               </div>
             </div>
-            <div id="pool-scope-tags-wrap" class="tag-chips hidden"></div>
           </div>
-        </section>
 
-        <!-- Auto-Discovered Peer Pools (1-Click Join) -->
-        <section id="discovered-pools-section" class="section hidden">
-          <div class="section-header">
-            <h2>Available Pools from Paired Peers <span class="sub">(1-click Join &amp; pick local folder)</span></h2>
-            <span id="discovered-pools-pill" class="selected-pill">0 available</span>
-          </div>
-          <div id="discovered-pools-list" class="transfers-list"></div>
-        </section>
-
-        <!-- Pool Peers -->
-        <section class="section">
-          <div class="section-header">
-            <h2>Synced Peers <span class="sub">(matching peers for this pool)</span></h2>
-            <span id="pool-stats-pill" class="selected-pill">0 files · 0 B</span>
-          </div>
-          <div id="pool-peers-list" class="pool-peers-grid">
-            <div class="empty-sm">No paired devices online yet</div>
-          </div>
-        </section>
-
-        <!-- Live Pool Delta/Resume Transfer Progress -->
-        <div id="pool-active-transfer" class="transfer-row hidden"></div>
-
-        <!-- Pool Drop Zone + Files Table -->
-        <section id="pool-drop-zone" class="drop-zone pool-drop-zone">
-          <div class="drop-zone-inner">
-            <h3 style="margin:0 0 4px">Drop files or folders to add to this Pool</h3>
-            <p style="margin:0 0 10px">Or edit directly inside the Pool Folder — changes sync automatically over TLS.</p>
-            <button id="btn-pool-add-files" class="btn-primary btn-sm">+ Add Files to Pool</button>
-          </div>
-        </section>
-
-        <section class="section">
-          <div class="section-header">
-            <h2 id="pool-files-heading">Pool Files</h2>
-          </div>
-          <div id="pool-files-list" class="transfers-list">
-            <div class="empty-sm">Pool folder is empty. Enable Sync and add files to share across your devices.</div>
-          </div>
-        </section>
-      </div> <!-- end tab-panel-pool -->
-
-      <!-- TAB 3: ENCRYPTED SECRETS (RAM-ONLY + OS AUTH) -->
-      <div id="tab-panel-secrets" class="tab-panel hidden">
-        <section class="card secret-compose-card">
-          <div class="card-header" style="margin-bottom:4px">
-            <h2>Send Encrypted Secret</h2>
-            <span class="badge-tls">TLS 1.3 + AES-256-GCM · RAM-Only</span>
-          </div>
-          <p class="hint">
-            Secrets are end-to-end encrypted, never written to disk, self-expire automatically, and require the receiver's system password / Touch ID to reveal or copy.
-          </p>
-
-          <div class="secret-targets-wrap">
-            <span class="label-sm">Target Devices (click a #tag group or individual paired peers):</span>
-            <div id="secret-tag-groups" class="tag-chips hidden" style="margin-bottom:4px"></div>
-            <div id="secret-peers-list" class="secret-peers-bar">
-              <div class="empty-sm">No paired devices online yet</div>
+          <!-- Refined Sequoia Drop Well -->
+          <div id="drop-zone" class="seq-drop-well">
+            <div class="seq-drop-circle">↓</div>
+            <h3 id="drop-zone-title">Drag &amp; Drop files or folders here</h3>
+            <p id="drop-zone-subtitle">Select one or more paired devices above, or drop files directly onto any device tile or #tag group.</p>
+            <div class="seq-drop-actions">
+              <button id="btn-pick-files" class="seq-btn-primary">Choose Files…</button>
+              <button id="btn-open-drop-quick" class="seq-btn-subtle">Open Drop Folder</button>
             </div>
           </div>
 
-          <div class="secret-form-grid">
-            <input id="secret-label" type="text" placeholder="Label (e.g. Wi-Fi Password, Server Login)" />
-            <input id="secret-username" type="text" placeholder="Username / Email (optional)" />
-          </div>
-
-          <div class="field-row" style="margin-bottom:0">
-            <input id="secret-password" type="password" placeholder="Password or secret value…" />
-            <button id="btn-toggle-compose-eye" class="btn-secondary btn-sm" title="Show/hide while typing">👁</button>
-            <button id="btn-gen-password" class="btn-secondary btn-sm" title="Generate strong 20-char password">Generate</button>
-          </div>
-
-          <input id="secret-note" type="text" placeholder="Optional note (e.g. 2FA backup or host URL)" />
-
-          <div class="secret-options-row">
-            <div class="expiry-chips" id="expiry-chips">
-              <span class="label-sm">Expires in:</span>
-              <button type="button" class="chip" data-ttl="60">1m</button>
-              <button type="button" class="chip active" data-ttl="300">5m</button>
-              <button type="button" class="chip" data-ttl="900">15m</button>
-              <button type="button" class="chip" data-ttl="3600">1h</button>
+          <!-- Recent Transfers (Grouped Inset List) -->
+          <div class="seq-section">
+            <div class="seq-section-bar">
+              <span class="seq-group-label">Recent Transfers</span>
+              <button id="btn-clear-transfers" class="seq-link-btn muted">Clear Completed</button>
             </div>
-            <label class="toggle-row" style="margin-top:0">
-              <input id="secret-burn-toggle" type="checkbox" />
-              <span>Burn after first view/copy</span>
-            </label>
-            <button id="btn-send-secret" class="btn-primary">Send Secret</button>
+            <div id="transfers-list" class="seq-inset-list">
+              <div class="seq-empty-row">No transfers yet. Drop a file to start.</div>
+            </div>
           </div>
         </section>
 
-        <section class="section">
-          <div class="section-header">
-            <h2>Received Secrets Vault <span class="sub">(RAM-Only · Requires OS Auth)</span></h2>
-            <span id="clipboard-status" class="selected-pill"></span>
+        <!-- ==================== VIEW 2: SYNC POOL (FINDER STYLE) ==================== -->
+        <section id="view-pool" class="seq-view hidden">
+          <!-- Inset Pool Config Panel (Hairline Divided) -->
+          <div class="seq-inset-group">
+            <div class="seq-setting-row">
+              <div class="seq-row-text min-w-0">
+                <div class="seq-row-title-inline">
+                  <strong id="active-pool-title">Default Pool</strong>
+                  <span id="active-pool-id-pill" class="seq-badge-muted">id: default</span>
+                </div>
+                <div id="pool-folder-path" class="seq-mono-path" title="">—</div>
+              </div>
+              <div class="seq-row-controls">
+                <button id="btn-open-pool-folder" class="seq-btn-subtle">Open</button>
+                <button id="btn-choose-pool-folder" class="seq-btn-subtle">Change…</button>
+                <button id="btn-delete-pool" class="seq-btn-danger-subtle hidden" title="Remove pool config (keeps local files)">Remove</button>
+                <label class="seq-switch" title="Enable or pause sync for this pool">
+                  <input id="toggle-pool-sync" type="checkbox" />
+                  <span class="seq-switch-track"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="seq-setting-row wrap">
+              <div class="seq-row-text">
+                <div class="seq-row-title">Sync Scope</div>
+                <div class="seq-muted-sm">FastCDC delta sync &amp; auto-resume · Deleted files move safely to <code>.pool-trash</code></div>
+              </div>
+              <div class="seq-row-controls">
+                <div class="seq-segmented">
+                  <button id="btn-scope-all" class="seq-seg-btn active">All Paired</button>
+                  <button id="btn-scope-tags" class="seq-seg-btn">Specific Tags</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="pool-scope-tags-row" class="seq-setting-row hidden">
+              <div id="pool-scope-tags-wrap" class="seq-tag-strip"></div>
+            </div>
+
+            <!-- Live FastCDC Delta/Resume Progress Row -->
+            <div id="pool-active-transfer" class="seq-setting-row block hidden"></div>
           </div>
-          <div id="secrets-vault-list" class="transfers-list">
-            <div class="empty-sm">No active secrets in memory. Received passwords auto-expire and never touch disk.</div>
+
+          <!-- Auto-Discovered Peer Pools (1-Click Join) -->
+          <div id="discovered-pools-section" class="seq-section hidden">
+            <div class="seq-section-bar">
+              <span class="seq-group-label">Discovered Peer Pools</span>
+              <span id="discovered-pools-pill" class="seq-muted-sm">0 available</span>
+            </div>
+            <div id="discovered-pools-list" class="seq-inset-list accent-border"></div>
+          </div>
+
+          <!-- Synced Peers for Active Pool -->
+          <div class="seq-section">
+            <div class="seq-section-bar">
+              <span class="seq-group-label">Synced Peers</span>
+              <span id="pool-stats-pill" class="seq-muted-sm">0 files · 0 B</span>
+            </div>
+            <div id="pool-peers-list" class="seq-pool-peers-grid">
+              <div class="seq-empty-row">No paired devices online yet</div>
+            </div>
+          </div>
+
+          <!-- Compact Pool Drop Strip -->
+          <div id="pool-drop-zone" class="seq-pool-drop">
+            <span>Drop files or folders here to add to <strong id="pool-drop-name">this Pool</strong> — or edit directly inside the local folder.</span>
+          </div>
+
+          <!-- Finder-Style File Table -->
+          <div class="seq-section">
+            <div class="seq-section-bar">
+              <span id="pool-files-heading" class="seq-group-label">Pool Files</span>
+            </div>
+            <div class="seq-finder-table">
+              <div class="seq-finder-head">
+                <span>Name</span>
+                <span>Origin</span>
+                <span class="align-right">Size</span>
+                <span class="align-right">Actions</span>
+              </div>
+              <div id="pool-files-list" class="seq-finder-body">
+                <div class="seq-empty-row">Pool folder is empty. Enable Sync and add files to share across your devices.</div>
+              </div>
+            </div>
           </div>
         </section>
-      </div>
-    </main>
+
+        <!-- ==================== VIEW 3: SECRETS VAULT (APPLE PASSWORDS SPLIT) ==================== -->
+        <section id="view-secrets" class="seq-view seq-view-split hidden">
+          <!-- Left Master List -->
+          <div class="seq-split-list">
+            <div class="seq-split-header">
+              <span class="seq-group-label">In Memory (RAM Only)</span>
+              <span class="seq-badge-green">Zero Disk</span>
+            </div>
+            <div id="secrets-vault-list" class="seq-secrets-master">
+              <div class="seq-empty-row">No active secrets in memory.</div>
+            </div>
+          </div>
+
+          <!-- Right Detail / Composer Pane -->
+          <div class="seq-split-detail">
+            <!-- Mode A: Selected Secret Detail (Apple Passwords style) -->
+            <div id="secret-detail-panel" class="seq-detail-box hidden"></div>
+
+            <!-- Mode B: Compose New Encrypted Secret -->
+            <div id="secret-compose-panel" class="seq-detail-box">
+              <div class="seq-detail-head">
+                <div>
+                  <h3>Send Encrypted Secret</h3>
+                  <p class="seq-muted-sm">Double-encrypted (TLS 1.3 + AES-256-GCM). Auto-wipes from recipient RAM; requires OS password / Touch ID to unlock.</p>
+                </div>
+              </div>
+
+              <div class="seq-inset-group">
+                <div class="seq-setting-row block">
+                  <div class="seq-row-title" style="margin-bottom:6px">Recipients (click a #tag group or paired devices)</div>
+                  <div id="secret-tag-groups" class="seq-tag-strip hidden" style="margin-bottom:8px"></div>
+                  <div id="secret-peers-list" class="seq-secret-peers-bar">
+                    <div class="seq-muted-sm">No paired devices online yet</div>
+                  </div>
+                </div>
+
+                <div class="seq-form-row">
+                  <label for="secret-label">Label</label>
+                  <input id="secret-label" type="text" placeholder="e.g. Wi-Fi Password, Staging SSH" />
+                </div>
+
+                <div class="seq-form-row">
+                  <label for="secret-username">Username</label>
+                  <input id="secret-username" type="text" placeholder="Username or email (optional)" />
+                </div>
+
+                <div class="seq-form-row">
+                  <label for="secret-password">Secret</label>
+                  <div class="seq-inline-input">
+                    <input id="secret-password" type="password" placeholder="Password or secret value…" />
+                    <button id="btn-toggle-compose-eye" type="button" class="seq-btn-subtle" title="Show/hide while typing">👁</button>
+                    <button id="btn-gen-password" type="button" class="seq-btn-subtle" title="Generate 20-char password">Generate</button>
+                  </div>
+                </div>
+
+                <div class="seq-form-row">
+                  <label for="secret-note">Note</label>
+                  <input id="secret-note" type="text" placeholder="Optional note (e.g. host URL or 2FA hint)" />
+                </div>
+
+                <div class="seq-setting-row">
+                  <div class="seq-row-title">Auto-Expire</div>
+                  <div class="seq-segmented" id="expiry-chips">
+                    <button type="button" class="seq-seg-btn" data-ttl="60">1m</button>
+                    <button type="button" class="seq-seg-btn active" data-ttl="300">5m</button>
+                    <button type="button" class="seq-seg-btn" data-ttl="900">15m</button>
+                    <button type="button" class="seq-seg-btn" data-ttl="3600">1h</button>
+                  </div>
+                </div>
+
+                <div class="seq-setting-row">
+                  <div>
+                    <div class="seq-row-title">Burn after first reveal / copy</div>
+                    <div class="seq-muted-sm">Immediately wipes from recipient memory after one use</div>
+                  </div>
+                  <label class="seq-switch">
+                    <input id="secret-burn-toggle" type="checkbox" />
+                    <span class="seq-switch-track"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="seq-detail-actions">
+                <button id="btn-send-secret" class="seq-btn-primary">Send Encrypted Secret</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 4: SETTINGS (SYSTEM SETTINGS STYLE) ==================== -->
+        <section id="view-settings" class="seq-view hidden">
+          <div class="seq-settings-container">
+
+            <!-- Group 1: Device Identity -->
+            <div class="seq-settings-section">
+              <div class="seq-group-label">Device Identity</div>
+              <div class="seq-inset-group">
+                <div class="seq-setting-row">
+                  <div>
+                    <div class="seq-row-title">Device Name</div>
+                    <div class="seq-muted-sm">Visible to other devices on LAN &amp; Tailscale VPN</div>
+                  </div>
+                  <div class="seq-row-controls">
+                    <input id="device-name" type="text" class="seq-input-sm" placeholder="Device name" readonly />
+                    <button id="btn-save-name" class="seq-btn-subtle hidden" title="Save device name">Save</button>
+                    <button id="btn-edit-name" class="seq-btn-subtle" title="Edit device name">✎</button>
+                  </div>
+                </div>
+
+                <div class="seq-setting-row wrap">
+                  <div>
+                    <div class="seq-row-title">Device Tags (Groups)</div>
+                    <div class="seq-muted-sm">Broadcast to peers for batch #tag drops and scoped Sync Pools</div>
+                  </div>
+                  <div class="seq-tags-editor">
+                    <div id="self-tags-list" class="seq-tag-strip"></div>
+                    <div class="seq-row-controls">
+                      <input id="self-tag-input" type="text" class="seq-input-sm" placeholder="Add tag (e.g. work)…" />
+                      <button id="btn-add-self-tag" class="seq-btn-subtle">+ Add</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Group 2: Network & Encryption -->
+            <div class="seq-settings-section">
+              <div class="seq-group-label">Network &amp; Encryption</div>
+              <div class="seq-inset-group">
+                <div class="seq-setting-row">
+                  <div>
+                    <div class="seq-row-title">Bind Network Interface</div>
+                    <div class="seq-muted-sm">Choose Tailscale VPN, LAN Wi-Fi, or All Interfaces</div>
+                  </div>
+                  <select id="bind-interface" class="seq-select"></select>
+                </div>
+
+                <div class="seq-setting-row wrap">
+                  <div>
+                    <div class="seq-row-title">Listening Addresses</div>
+                    <div class="seq-muted-sm">Active endpoints on this machine</div>
+                  </div>
+                  <div id="network-addresses" class="seq-addr-pills"></div>
+                </div>
+
+                <div class="seq-setting-row">
+                  <div class="min-w-0">
+                    <div class="seq-row-title">TLS Certificate Fingerprint (SHA-256)</div>
+                    <code id="device-fingerprint" class="seq-mono-fp">Loading…</code>
+                  </div>
+                  <button id="btn-copy-fingerprint" class="seq-btn-subtle">Copy</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Group 3: Files & System Integration -->
+            <div class="seq-settings-section">
+              <div class="seq-group-label">Files &amp; System Integration</div>
+              <div class="seq-inset-group">
+                <div class="seq-setting-row">
+                  <div class="min-w-0">
+                    <div class="seq-row-title">Drop Folder</div>
+                    <div id="drop-folder-path" class="seq-mono-path" title="">—</div>
+                  </div>
+                  <div class="seq-row-controls">
+                    <button id="btn-open-folder" class="seq-btn-subtle">Open</button>
+                    <button id="btn-choose-folder" class="seq-btn-subtle">Change…</button>
+                  </div>
+                </div>
+
+                <div class="seq-setting-row">
+                  <div>
+                    <div class="seq-row-title">Auto-save incoming files</div>
+                    <div class="seq-muted-sm">Save files from paired devices straight to your Drop Folder</div>
+                  </div>
+                  <label class="seq-switch">
+                    <input id="toggle-auto-accept" type="checkbox" checked />
+                    <span class="seq-switch-track"></span>
+                  </label>
+                </div>
+
+                <div id="os-integration-row" class="seq-setting-row hidden">
+                  <div>
+                    <div id="ctx-menu-title" class="seq-row-title">Finder Quick Action ("Send via lanDrop")</div>
+                    <div id="ctx-menu-hint" class="seq-muted-sm">Right-click any file to send to devices or #tag groups</div>
+                  </div>
+                  <label class="seq-switch">
+                    <input id="toggle-ctx-menu" type="checkbox" />
+                    <span class="seq-switch-track"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <!-- Group 4: Trusted Devices -->
+            <div class="seq-settings-section">
+              <div class="seq-section-bar">
+                <span class="seq-group-label">Trusted Devices (Pinned TLS)</span>
+                <span id="trusted-count" class="seq-muted-sm">0 paired</span>
+              </div>
+              <div id="trusted-list" class="seq-inset-list">
+                <div class="seq-empty-row">No paired devices yet</div>
+              </div>
+            </div>
+
+          </div>
+        </section>
+      </main>
+    </div>
   </div>
 
-  <!-- Pair Modal -->
-  <div id="pair-modal" class="modal hidden">
-    <div class="modal-backdrop"></div>
-    <div class="modal-dialog">
-      <h3>Pair with <span id="pair-modal-name">Device</span></h3>
-      <p class="hint">
-        Verify TLS fingerprint on the other device:<br />
-        <code id="pair-modal-fp" class="mono-sm"></code>
-      </p>
-      <input id="pair-pin-input" type="text" maxlength="6" placeholder="Enter 6-digit PIN" class="pin-input" />
-      <div id="pair-error" class="error-text hidden"></div>
-      <div class="modal-actions">
-        <button id="btn-pair-cancel" class="btn-secondary">Cancel</button>
-        <button id="btn-pair-submit" class="btn-primary">Pair Device</button>
+  <!-- ================= SHEET MODAL 1: PAIRING PIN & IPHONE WEB PORTAL ================= -->
+  <div id="pin-sheet-modal" class="seq-modal hidden">
+    <div class="seq-modal-backdrop" id="pin-sheet-backdrop"></div>
+    <div class="seq-sheet">
+      <div class="seq-sheet-body center">
+        <div class="seq-sheet-icon">lD</div>
+        <h3>Pair Another Device</h3>
+        <p class="seq-muted-sm">
+          Enter this 6-digit PIN on macOS, Windows, Linux, Android, or open<br />
+          <code id="pin-portal-url" class="seq-mono-inline">https://127.0.0.1:53317</code> on iPhone Safari.
+        </p>
+        <div id="pairing-pin" class="seq-pin-big">------</div>
+      </div>
+      <div class="seq-sheet-footer">
+        <button id="btn-regen-pin" class="seq-btn-subtle">New PIN</button>
+        <button id="btn-close-pin-sheet" class="seq-btn-primary">Done</button>
       </div>
     </div>
   </div>
 
-  <!-- Toast -->
-  <div id="toast" class="toast hidden"></div>
+  <!-- ================= SHEET MODAL 2: PAIR WITH PEER ================= -->
+  <div id="pair-modal" class="seq-modal hidden">
+    <div class="seq-modal-backdrop" id="pair-modal-backdrop"></div>
+    <div class="seq-sheet">
+      <div class="seq-sheet-body">
+        <h3>Pair with <span id="pair-modal-name">Device</span></h3>
+        <p class="seq-muted-sm">
+          Verify TLS fingerprint on the other device:<br />
+          <code id="pair-modal-fp" class="seq-mono-fp"></code>
+        </p>
+        <input id="pair-pin-input" type="text" maxlength="6" placeholder="6-digit PIN" class="seq-pin-input" />
+        <div id="pair-error" class="seq-error-text hidden"></div>
+      </div>
+      <div class="seq-sheet-footer">
+        <button id="btn-pair-cancel" class="seq-btn-subtle">Cancel</button>
+        <button id="btn-pair-submit" class="seq-btn-primary">Pair Device</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= SHEET MODAL 3: CREATE NEW SYNC POOL ================= -->
+  <div id="new-pool-modal" class="seq-modal hidden">
+    <div class="seq-modal-backdrop" id="new-pool-backdrop"></div>
+    <div class="seq-sheet seq-sheet-wide">
+      <div class="seq-sheet-body">
+        <h3>Create Sync Pool</h3>
+        <p class="seq-muted-sm">Sync an independent folder across all paired devices or only devices matching specific #tags.</p>
+
+        <div class="seq-inset-group">
+          <div class="seq-form-row">
+            <label for="new-pool-name">Pool Name</label>
+            <input id="new-pool-name" type="text" placeholder="e.g. Work Docs, Family Photos" />
+          </div>
+          <div class="seq-form-row">
+            <label for="new-pool-folder">Folder</label>
+            <div class="seq-inline-input">
+              <input id="new-pool-folder" type="text" placeholder="Leave blank for default folder" />
+              <button id="btn-new-pool-browse" type="button" class="seq-btn-subtle">Browse…</button>
+            </div>
+          </div>
+          <div class="seq-setting-row">
+            <div class="seq-row-title">Sync Scope</div>
+            <div class="seq-segmented">
+              <button id="np-mode-all" type="button" class="seq-seg-btn active">All Paired</button>
+              <button id="np-mode-tags" type="button" class="seq-seg-btn">Specific Tags</button>
+            </div>
+          </div>
+          <div id="new-pool-tags-row" class="seq-form-row hidden">
+            <label for="new-pool-tags">Tags</label>
+            <input id="new-pool-tags" type="text" placeholder="Comma-separated (e.g. work, studio)" />
+          </div>
+        </div>
+      </div>
+      <div class="seq-sheet-footer">
+        <button id="btn-new-pool-cancel" class="seq-btn-subtle">Cancel</button>
+        <button id="btn-new-pool-create" class="seq-btn-primary">Create &amp; Enable</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Toast -->
+  <div id="toast" class="seq-toast hidden"></div>
 
   <script src="app.js"></script>
 </body>
