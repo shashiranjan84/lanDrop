@@ -29,6 +29,14 @@
           <button id="btn-save-name" class="btn-secondary btn-sm hidden" title="Save device name">Save</button>
           <button id="btn-edit-name" class="btn-secondary btn-sm btn-icon-sq" title="Edit device name">✎</button>
         </div>
+        <div class="tags-box">
+          <span class="label">Device Tags <small style="opacity:0.7">(groups)</small></span>
+          <div id="self-tags-list" class="tag-chips"></div>
+          <div class="field-row" style="margin-bottom:0">
+            <input id="self-tag-input" type="text" placeholder="Add tag (e.g. work, studio)..." />
+            <button id="btn-add-self-tag" class="btn-secondary btn-sm">+ Add</button>
+          </div>
+        </div>
         <div class="bind-box">
           <label for="bind-interface" class="label">Bind Interface</label>
           <select id="bind-interface"></select>
@@ -130,6 +138,8 @@
             <button id="btn-select-all" class="btn-link">Select All Paired</button>
           </div>
         </div>
+        <!-- Tag Group Filter & Direct Drop Bar -->
+        <div id="drop-tag-groups" class="tag-group-bar hidden"></div>
         <div id="peers-grid" class="peers-grid">
           <div class="empty-state">
             Scanning local network for lanDrop devices…<br />
@@ -160,21 +170,60 @@
       </section>
       </div> <!-- end tab-panel-drop -->
 
-      <!-- TAB 2: POOL FOLDER SYNC -->
+      <!-- TAB 2: MULTI-POOL FOLDER SYNC -->
       <div id="tab-panel-pool" class="tab-panel hidden">
+        <!-- Pool Switcher + New Pool Creator -->
+        <section class="card pool-switcher-card">
+          <div class="card-header" style="margin-bottom:6px">
+            <h2>My Sync Pools</h2>
+            <div style="display:flex; gap:6px;">
+              <button id="btn-discover-pools" class="btn-secondary btn-sm" title="Scan paired peers for pools">↻ Scan Peer Pools</button>
+              <button id="btn-new-pool-toggle" class="btn-primary btn-sm">+ New Pool</button>
+            </div>
+          </div>
+
+          <div id="new-pool-form" class="new-pool-form hidden">
+            <div class="secret-form-grid">
+              <input id="new-pool-name" type="text" placeholder="Pool name (e.g. Work Docs, Family Photos)" />
+              <div style="display:flex; gap:6px;">
+                <input id="new-pool-folder" type="text" placeholder="Local folder (leave blank for default)" />
+                <button id="btn-new-pool-browse" class="btn-secondary btn-sm">Browse</button>
+              </div>
+            </div>
+            <div class="new-pool-scope-row">
+              <span class="label-sm">Sync scope:</span>
+              <label class="inline-opt"><input type="radio" name="np-mode" value="all" checked /> All Paired</label>
+              <label class="inline-opt"><input type="radio" name="np-mode" value="tags" /> Specific Tags</label>
+              <input id="new-pool-tags" type="text" placeholder="Tags comma-separated (e.g. work, studio)" class="hidden" style="flex:1; min-width:160px;" />
+            </div>
+            <div style="display:flex; justify-content:flex-end; gap:8px;">
+              <button id="btn-new-pool-cancel" class="btn-secondary btn-sm">Cancel</button>
+              <button id="btn-new-pool-create" class="btn-primary btn-sm">Create &amp; Enable Pool</button>
+            </div>
+          </div>
+
+          <div id="pool-pills-bar" class="pool-pills-bar"></div>
+        </section>
+
+        <!-- Active Pool Config Card -->
         <section class="card pool-config-card">
           <div class="pool-config-top">
             <div>
-              <h2 style="margin:0 0 4px">Pool Folder Mesh Sync</h2>
+              <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px;">
+                <h2 id="active-pool-title" style="margin:0">Default Pool</h2>
+                <span id="active-pool-id-pill" class="pill">id: default</span>
+              </div>
               <p class="hint" style="margin:0">
-                Files auto-sync across every paired device with FastCDC delta sync &amp; automatic resume.
-                Deletes safely move to <code>.pool-trash</code>; optional <code>.landropignore</code> skips files.
+                FastCDC delta sync &amp; automatic resume. Deletes safely move to <code>.pool-trash</code>; optional <code>.landropignore</code> skips files.
               </p>
             </div>
-            <label class="pool-switch">
-              <input id="toggle-pool-sync" type="checkbox" />
-              <span id="pool-sync-label">Sync OFF</span>
-            </label>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <button id="btn-delete-pool" class="btn-danger hidden" title="Stop syncing and remove this pool config (files stay on disk)">Remove Pool</button>
+              <label class="pool-switch">
+                <input id="toggle-pool-sync" type="checkbox" />
+                <span id="pool-sync-label">Sync OFF</span>
+              </label>
+            </div>
           </div>
 
           <div class="pool-folder-row">
@@ -183,12 +232,33 @@
             <button id="btn-open-pool-folder" class="btn-secondary btn-sm">Open</button>
             <button id="btn-pool-sync-now" class="btn-primary btn-sm">↻ Sync Now</button>
           </div>
+
+          <!-- Tag-Based Sync Scope -->
+          <div class="pool-scope-box">
+            <div class="pool-scope-head">
+              <span class="label-sm">SYNC SCOPE (BY DEVICE TAGS)</span>
+              <div class="scope-seg">
+                <button id="btn-scope-all" class="scope-btn active">All Paired</button>
+                <button id="btn-scope-tags" class="scope-btn">Specific Tags</button>
+              </div>
+            </div>
+            <div id="pool-scope-tags-wrap" class="tag-chips hidden"></div>
+          </div>
+        </section>
+
+        <!-- Auto-Discovered Peer Pools (1-Click Join) -->
+        <section id="discovered-pools-section" class="section hidden">
+          <div class="section-header">
+            <h2>Available Pools from Paired Peers <span class="sub">(1-click Join &amp; pick local folder)</span></h2>
+            <span id="discovered-pools-pill" class="selected-pill">0 available</span>
+          </div>
+          <div id="discovered-pools-list" class="transfers-list"></div>
         </section>
 
         <!-- Pool Peers -->
         <section class="section">
           <div class="section-header">
-            <h2>Synced Peers <span class="sub">(check paired devices to include in mesh)</span></h2>
+            <h2>Synced Peers <span class="sub">(matching peers for this pool)</span></h2>
             <span id="pool-stats-pill" class="selected-pill">0 files · 0 B</span>
           </div>
           <div id="pool-peers-list" class="pool-peers-grid">
@@ -202,15 +272,15 @@
         <!-- Pool Drop Zone + Files Table -->
         <section id="pool-drop-zone" class="drop-zone pool-drop-zone">
           <div class="drop-zone-inner">
-            <h3 style="margin:0 0 4px">Drop files or folders to add to Pool</h3>
-            <p style="margin:0 0 10px">Or edit directly inside your Pool Folder — changes sync automatically over TLS.</p>
+            <h3 style="margin:0 0 4px">Drop files or folders to add to this Pool</h3>
+            <p style="margin:0 0 10px">Or edit directly inside the Pool Folder — changes sync automatically over TLS.</p>
             <button id="btn-pool-add-files" class="btn-primary btn-sm">+ Add Files to Pool</button>
           </div>
         </section>
 
         <section class="section">
           <div class="section-header">
-            <h2>Pool Files</h2>
+            <h2 id="pool-files-heading">Pool Files</h2>
           </div>
           <div id="pool-files-list" class="transfers-list">
             <div class="empty-sm">Pool folder is empty. Enable Sync and add files to share across your devices.</div>
@@ -230,7 +300,8 @@
           </p>
 
           <div class="secret-targets-wrap">
-            <span class="label-sm">Target Devices (select one or more paired peers):</span>
+            <span class="label-sm">Target Devices (click a #tag group or individual paired peers):</span>
+            <div id="secret-tag-groups" class="tag-chips hidden" style="margin-bottom:4px"></div>
             <div id="secret-peers-list" class="secret-peers-bar">
               <div class="empty-sm">No paired devices online yet</div>
             </div>

@@ -48,6 +48,7 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
     private static final int REQ_PICK_FILES = 1002;
     private static final int REQ_PICK_POOL_FOLDER = 1003;
     private static final int REQ_AUTH_SECRET = 1004;
+    private static final int REQ_JOIN_POOL_FOLDER = 1005;
 
     private LanDropService service;
     private boolean bound = false;
@@ -55,16 +56,24 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
 
     private TextView tvAddresses;
     private EditText etDeviceName;
+    private EditText etDeviceTags;
     private Spinner spBindInterface;
     private final List<String> bindValues = new ArrayList<>();
     private boolean updatingSpinner = false;
+    private boolean updatingPoolSpinner = false;
     private TextView tvPin;
     private TextView tvDropFolder;
     private Switch swAutoAccept;
+    private Spinner spActivePool;
+    private final List<String> poolIds = new ArrayList<>();
+    private TextView tvPoolScope;
     private TextView tvPoolFolder;
     private TextView tvPoolStatus;
+    private LinearLayout discoveredPoolsContainer;
     private LinearLayout poolFilesContainer;
     private Switch swPoolSync;
+    private PoolSyncManager.DiscoveredPool pendingJoinPool = null;
+    private LinearLayout tagGroupsContainer;
     private LinearLayout secretsContainer;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private String pendingAuthSecretId = null;
@@ -245,6 +254,37 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
         nameRow.addView(btnEditName);
         bindCard.addView(nameRow);
 
+        TextView tagsTitle = makeSectionTitle("DEVICE TAGS / GROUPS (COMMA-SEPARATED)");
+        tagsTitle.setPadding(0, dp(8), 0, dp(4));
+        bindCard.addView(tagsTitle);
+        LinearLayout tagsRow = new LinearLayout(this);
+        tagsRow.setOrientation(LinearLayout.HORIZONTAL);
+        etDeviceTags = new EditText(this);
+        etDeviceTags.setHint("e.g. phones, personal, work");
+        etDeviceTags.setTextColor(Color.WHITE);
+        etDeviceTags.setHintTextColor(Color.parseColor("#64748B"));
+        etDeviceTags.setSingleLine(true);
+        etDeviceTags.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Button btnSaveTags = makeButton("Save Tags", "#1E293B");
+        btnSaveTags.setOnClickListener(v -> {
+            if (service == null) return;
+            String raw = etDeviceTags.getText().toString();
+            List<String> list = new ArrayList<>();
+            for (String part : raw.split(",")) {
+                String clean = ConfigStore.normalizeTag(part);
+                if (!clean.isEmpty() && !list.contains(clean)) list.add(clean);
+            }
+            service.getConfig().setDeviceTags(list);
+            etDeviceTags.setText(String.join(", ", list));
+            if (service.getDiscovery() != null) {
+                bg.execute(() -> service.getDiscovery().broadcastPresence());
+            }
+            Toast.makeText(this, list.isEmpty() ? "Cleared device tags" : "Saved tags: #" + String.join(" #", list), Toast.LENGTH_SHORT).show();
+        });
+        tagsRow.addView(etDeviceTags);
+        tagsRow.addView(btnSaveTags);
+        bindCard.addView(tagsRow);
+
         TextView bindTitle = makeSectionTitle("BIND INTERFACE (LOCAL / TAILSCALE)");
         bindTitle.setPadding(0, dp(10), 0, dp(4));
         bindCard.addView(bindTitle);
@@ -315,19 +355,56 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
         folderCard.addView(swAutoAccept);
         root.addView(folderCard);
 
-        // Card 2b: Pool Folder Mesh Sync
+        // Card 2b: Multi-Pool Folder Mesh Sync
         LinearLayout poolCard = makeCard();
-        poolCard.addView(makeSectionTitle("POOL FOLDER MESH SYNC"));
+        LinearLayout poolHeader = new LinearLayout(this);
+        poolHeader.setOrientation(LinearLayout.HORIZONTAL);
+        poolHeader.setGravity(Gravity.CENTER_VERTICAL);
+        TextView poolTitle = makeSectionTitle("MULTI-POOL MESH SYNC (FASTCDC DELTA)");
+        poolTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Button btnNewPool = makeButton("+ New Pool", "#2563EB");
+        btnNewPool.setTextSize(11);
+        btnNewPool.setOnClickListener(v -> showCreatePoolDialog());
+        poolHeader.addView(poolTitle);
+        poolHeader.addView(btnNewPool);
+        poolCard.addView(poolHeader);
+
+        spActivePool = new Spinner(this);
+        spActivePool.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                if (updatingPoolSpinner || service == null || pos < 0 || pos >= poolIds.size()) return;
+                String chosenId = poolIds.get(pos);
+                if (service.getPoolSync() != null) {
+                    service.getPoolSync().setActivePoolId(chosenId);
+                }
+                refreshActivePoolCard();
+            }
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {}
+        });
+        poolCard.addView(spActivePool);
+
+        tvPoolScope = new TextView(this);
+        tvPoolScope.setTextColor(Color.parseColor("#93C5FD"));
+        tvPoolScope.setTextSize(11);
+        tvPoolScope.setPadding(0, dp(2), 0, dp(4));
+        poolCard.addView(tvPoolScope);
+
         swPoolSync = new Switch(this);
-        swPoolSync.setText("Enable Pool Sync across devices");
+        swPoolSync.setText("Enable Sync for this Pool");
         swPoolSync.setTextColor(Color.parseColor("#CBD5E1"));
         swPoolSync.setOnCheckedChangeListener((btn, checked) -> {
-            if (service != null) {
-                service.getConfig().setPoolSyncEnabled(checked);
-                if (checked && service.getPoolSync() != null) {
-                    bg.execute(() -> service.getPoolSync().syncNow());
-                } else if (service.getPoolSync() != null) {
-                    service.getPoolSync().emitStatus();
+            if (updatingPoolSpinner || service == null) return;
+            String pid = service.getPoolSync() != null ? service.getPoolSync().getActivePoolId() : "default";
+            ConfigStore.PoolConfig pc = service.getConfig().getPool(pid);
+            if (pc != null) {
+                pc.enabled = checked;
+                service.getConfig().upsertPool(pc);
+                if (service.getPoolSync() != null) {
+                    service.getPoolSync().syncSubPoolsWithConfig();
+                    if (checked) bg.execute(() -> service.getPoolSync().syncNow());
+                    else service.getPoolSync().emitStatus();
                 }
             }
         });
@@ -341,7 +418,7 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
 
         LinearLayout poolBtnRow = new LinearLayout(this);
         poolBtnRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button btnPickPool = makeButton("Choose Pool Folder", "#2563EB");
+        Button btnPickPool = makeButton("Choose Folder", "#2563EB");
         btnPickPool.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         btnPickPool.setOnClickListener(v -> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
@@ -364,6 +441,10 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
         tvPoolStatus.setTextSize(12);
         tvPoolStatus.setPadding(0, dp(6), 0, dp(6));
         poolCard.addView(tvPoolStatus);
+
+        discoveredPoolsContainer = new LinearLayout(this);
+        discoveredPoolsContainer.setOrientation(LinearLayout.VERTICAL);
+        poolCard.addView(discoveredPoolsContainer);
 
         poolFilesContainer = new LinearLayout(this);
         poolFilesContainer.setOrientation(LinearLayout.VERTICAL);
@@ -438,6 +519,9 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
         peersHeader.addView(peersTitle);
         peersHeader.addView(btnSelectAll);
         peersCard.addView(peersHeader);
+        tagGroupsContainer = new LinearLayout(this);
+        tagGroupsContainer.setOrientation(LinearLayout.HORIZONTAL);
+        peersCard.addView(tagGroupsContainer);
         peersContainer = new LinearLayout(this);
         peersContainer.setOrientation(LinearLayout.VERTICAL);
         peersCard.addView(peersContainer);
@@ -542,11 +626,12 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
         runOnUiThread(() -> {
             ConfigStore cfg = service.getConfig();
             etDeviceName.setText(cfg.getDeviceName());
+            etDeviceTags.setText(String.join(", ", cfg.getDeviceTags()));
             tvPin.setText(service.getPin());
             tvDropFolder.setText(cfg.getDropFolderLabel());
             swAutoAccept.setChecked(cfg.isAutoAccept());
-            tvPoolFolder.setText(cfg.getPoolFolderLabel());
-            swPoolSync.setChecked(cfg.isPoolSyncEnabled());
+            refreshPoolsSpinner();
+            refreshActivePoolCard();
 
             List<DiscoveryManager.LocalAddress> addrs = DiscoveryManager.getLocalAddresses();
             StringBuilder sb = new StringBuilder();
@@ -865,12 +950,43 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
                 int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
                 getContentResolver().takePersistableUriPermission(treeUri, flags);
                 String label = treeUri.getLastPathSegment();
-                service.getConfig().setPoolTreeUri(treeUri.toString(), label != null ? label : treeUri.toString());
-                tvPoolFolder.setText(service.getConfig().getPoolFolderLabel());
-                if (service.getConfig().isPoolSyncEnabled() && service.getPoolSync() != null) {
-                    bg.execute(() -> service.getPoolSync().syncNow());
+                String pid = service.getPoolSync() != null ? service.getPoolSync().getActivePoolId() : "default";
+                ConfigStore.PoolConfig pc = service.getConfig().getPool(pid);
+                if (pc != null) {
+                    pc.treeUri = treeUri.toString();
+                    pc.folderLabel = label != null ? label : treeUri.toString();
+                    service.getConfig().upsertPool(pc);
+                    refreshActivePoolCard();
+                    if (pc.enabled && service.getPoolSync() != null) {
+                        bg.execute(() -> service.getPoolSync().syncNow());
+                    }
                 }
                 Toast.makeText(this, "Pool folder updated!", Toast.LENGTH_SHORT).show();
+            }
+        } else if (requestCode == REQ_JOIN_POOL_FOLDER) {
+            Uri treeUri = data.getData();
+            if (treeUri != null && service != null && pendingJoinPool != null) {
+                int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                getContentResolver().takePersistableUriPermission(treeUri, flags);
+                String label = treeUri.getLastPathSegment();
+                ConfigStore.PoolConfig pc = new ConfigStore.PoolConfig();
+                pc.id = pendingJoinPool.id;
+                pc.name = pendingJoinPool.name;
+                pc.treeUri = treeUri.toString();
+                pc.folderLabel = label != null ? label : treeUri.toString();
+                pc.enabled = true;
+                pc.syncMode = (pendingJoinPool.tags != null && !pendingJoinPool.tags.isEmpty()) ? "tags" : "all";
+                pc.tags = new ArrayList<>(pendingJoinPool.tags);
+                service.getConfig().upsertPool(pc);
+                pendingJoinPool = null;
+                if (service.getPoolSync() != null) {
+                    service.getPoolSync().syncSubPoolsWithConfig();
+                    service.getPoolSync().setActivePoolId(pc.id);
+                    bg.execute(() -> service.getPoolSync().syncNow());
+                }
+                refreshPoolsSpinner();
+                refreshActivePoolCard();
+                Toast.makeText(this, "Joined pool \"" + pc.name + "\"!", Toast.LENGTH_SHORT).show();
             }
         } else if (requestCode == REQ_PICK_FILES) {
             List<Uri> uris = new ArrayList<>();
@@ -887,10 +1003,121 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
         }
     }
 
+    private void refreshPoolsSpinner() {
+        if (service == null) return;
+        updatingPoolSpinner = true;
+        List<ConfigStore.PoolConfig> pools = service.getConfig().getPools();
+        List<String> labels = new ArrayList<>();
+        poolIds.clear();
+        for (ConfigStore.PoolConfig pc : pools) {
+            poolIds.add(pc.id);
+            String scope = ("tags".equals(pc.syncMode) && !pc.tags.isEmpty())
+                    ? ("#" + String.join(" #", pc.tags))
+                    : "All Paired";
+            labels.add(pc.name + " (" + scope + (pc.enabled ? " · ON" : " · OFF") + ")");
+        }
+        ArrayAdapter<String> ad = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, labels);
+        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spActivePool.setAdapter(ad);
+        String activeId = service.getPoolSync() != null ? service.getPoolSync().getActivePoolId() : "default";
+        int idx = poolIds.indexOf(activeId);
+        spActivePool.setSelection(idx >= 0 ? idx : 0);
+        updatingPoolSpinner = false;
+    }
+
+    private void refreshActivePoolCard() {
+        if (service == null) return;
+        updatingPoolSpinner = true;
+        String pid = service.getPoolSync() != null ? service.getPoolSync().getActivePoolId() : "default";
+        ConfigStore.PoolConfig pc = service.getConfig().getPool(pid);
+        if (pc != null) {
+            swPoolSync.setChecked(pc.enabled);
+            tvPoolFolder.setText(pc.folderLabel);
+            String scope = ("tags".equals(pc.syncMode) && !pc.tags.isEmpty())
+                    ? ("Tags: #" + String.join(" #", pc.tags))
+                    : "Scope: All Paired Devices";
+            tvPoolScope.setText("id: " + pc.id + " · " + scope);
+        }
+        updatingPoolSpinner = false;
+    }
+
+    private void showCreatePoolDialog() {
+        if (service == null) return;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(8));
+        EditText etName = new EditText(this);
+        etName.setHint("Pool name (e.g. Work Docs)");
+        EditText etTags = new EditText(this);
+        etTags.setHint("Optional tags (e.g. work, phones) — blank = All Paired");
+        box.addView(etName);
+        box.addView(etTags);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Create Sync Pool")
+                .setView(box)
+                .setPositiveButton("Create", (d, w) -> {
+                    String name = etName.getText().toString().trim();
+                    if (name.isEmpty()) name = "New Pool";
+                    List<String> tags = new ArrayList<>();
+                    for (String t : etTags.getText().toString().split(",")) {
+                        String clean = ConfigStore.normalizeTag(t);
+                        if (!clean.isEmpty() && !tags.contains(clean)) tags.add(clean);
+                    }
+                    ConfigStore.PoolConfig pc = new ConfigStore.PoolConfig();
+                    pc.id = ConfigStore.normalizePoolId(name);
+                    if (service.getConfig().getPool(pc.id) != null) {
+                        pc.id = pc.id + "-" + (System.currentTimeMillis() % 10000);
+                    }
+                    pc.name = name;
+                    pc.enabled = true;
+                    pc.syncMode = tags.isEmpty() ? "all" : "tags";
+                    pc.tags = tags;
+                    pc.folderLabel = "App Storage / lanDrop-Pools/" + pc.id;
+                    service.getConfig().upsertPool(pc);
+                    if (service.getPoolSync() != null) {
+                        service.getPoolSync().syncSubPoolsWithConfig();
+                        service.getPoolSync().setActivePoolId(pc.id);
+                        bg.execute(() -> service.getPoolSync().syncNow());
+                    }
+                    refreshPoolsSpinner();
+                    refreshActivePoolCard();
+                    Toast.makeText(this, "Created pool \"" + name + "\"", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
     @Override
     public void onPeersUpdated(List<DiscoveryManager.Peer> peers) {
         currentPeers = peers;
         runOnUiThread(() -> {
+            // Render #tag group quick-select pills
+            tagGroupsContainer.removeAllViews();
+            java.util.Map<String, List<DiscoveryManager.Peer>> tagMap = new java.util.TreeMap<>();
+            for (DiscoveryManager.Peer p : peers) {
+                if (!p.trusted) continue;
+                for (String t : p.tags) {
+                    tagMap.computeIfAbsent(t, k -> new ArrayList<>()).add(p);
+                }
+            }
+            for (java.util.Map.Entry<String, List<DiscoveryManager.Peer>> en : tagMap.entrySet()) {
+                Button gp = makeButton("#" + en.getKey() + " (" + en.getValue().size() + ")", "#1E293B");
+                gp.setTextSize(11);
+                gp.setPadding(dp(10), dp(4), dp(10), dp(4));
+                gp.setOnClickListener(v -> {
+                    selectedPeerIds.clear();
+                    for (DiscoveryManager.Peer m : en.getValue()) selectedPeerIds.add(m.deviceId);
+                    updateSelectedSummary();
+                    onPeersUpdated(currentPeers);
+                    Toast.makeText(this, "Selected #" + en.getKey() + " group", Toast.LENGTH_SHORT).show();
+                });
+                LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                glp.rightMargin = dp(6);
+                glp.topMargin = dp(4);
+                tagGroupsContainer.addView(gp, glp);
+            }
+
             peersContainer.removeAllViews();
             if (peers.isEmpty()) {
                 TextView empty = new TextView(this);
@@ -903,8 +1130,9 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
             for (DiscoveryManager.Peer p : peers) {
                 boolean isSel = p.trusted && selectedPeerIds.contains(p.deviceId);
                 String prefix = !p.trusted ? "" : (isSel ? "☑ " : "☐ ");
+                String tagTxt = p.tags.isEmpty() ? "" : ("  #" + String.join(" #", p.tags));
                 Button row = makeButton(
-                        prefix + p.name + " (" + p.platform + " · " + p.host + ")  " +
+                        prefix + p.name + " (" + p.platform + " · " + p.host + ")" + tagTxt + "  " +
                                 (p.trusted ? "[✓ Paired]" : "[Pair PIN]"),
                         isSel ? "#1D4ED8" : "#0F172A"
                 );
@@ -921,6 +1149,27 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
                     }
                     updateSelectedSummary();
                     onPeersUpdated(currentPeers);
+                });
+                row.setOnLongClickListener(v -> {
+                    if (!p.trusted || service == null) return false;
+                    EditText input = new EditText(this);
+                    input.setHint("Local tags (e.g. work, studio)");
+                    input.setText(String.join(", ", service.getConfig().getPeerLocalTags(p.deviceId)));
+                    new AlertDialog.Builder(this)
+                            .setTitle("Local Tags for " + p.name)
+                            .setView(input)
+                            .setPositiveButton("Save", (d, w) -> {
+                                List<String> tags = new ArrayList<>();
+                                for (String t : input.getText().toString().split(",")) {
+                                    String clean = ConfigStore.normalizeTag(t);
+                                    if (!clean.isEmpty() && !tags.contains(clean)) tags.add(clean);
+                                }
+                                service.getConfig().setPeerLocalTags(p.deviceId, tags);
+                                if (service.getDiscovery() != null) service.getDiscovery().refreshTrustFlags();
+                            })
+                            .setNegativeButton("Cancel", null)
+                            .show();
+                    return true;
                 });
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 lp.topMargin = dp(6);
@@ -966,6 +1215,41 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
                     ? String.format(java.util.Locale.US, "%.1f MB", totalBytes / (1024.0 * 1024.0))
                     : (totalBytes / 1024) + " KB";
             tvPoolStatus.setText(activeFiles.size() + " file(s) (" + sizeLabel + ") · " + statusText);
+
+            // Render auto-discovered peer pools ready for 1-tap Join
+            discoveredPoolsContainer.removeAllViews();
+            if (service != null && service.getPoolSync() != null) {
+                List<PoolSyncManager.DiscoveredPool> disc = service.getPoolSync().getDiscoveredPools();
+                for (PoolSyncManager.DiscoveredPool dpItem : disc) {
+                    LinearLayout dRow = new LinearLayout(this);
+                    dRow.setOrientation(LinearLayout.HORIZONTAL);
+                    dRow.setGravity(Gravity.CENTER_VERTICAL);
+                    dRow.setPadding(dp(8), dp(6), dp(8), dp(6));
+                    GradientDrawable dbg = new GradientDrawable();
+                    dbg.setColor(Color.parseColor("#172554"));
+                    dbg.setCornerRadius(dp(8));
+                    dRow.setBackground(dbg);
+                    TextView dTv = new TextView(this);
+                    String tStr = dpItem.tags.isEmpty() ? "" : (" #" + String.join(" #", dpItem.tags));
+                    dTv.setText("Peer Pool: " + dpItem.name + " (" + dpItem.fromName + ")" + tStr);
+                    dTv.setTextColor(Color.parseColor("#DBEAFE"));
+                    dTv.setTextSize(12);
+                    dTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+                    Button btnJoin = makeButton("Join", "#2563EB");
+                    btnJoin.setTextSize(11);
+                    btnJoin.setOnClickListener(v -> {
+                        pendingJoinPool = dpItem;
+                        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                        startActivityForResult(intent, REQ_JOIN_POOL_FOLDER);
+                    });
+                    dRow.addView(dTv);
+                    dRow.addView(btnJoin);
+                    LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    dlp.bottomMargin = dp(6);
+                    discoveredPoolsContainer.addView(dRow, dlp);
+                }
+            }
 
             poolFilesContainer.removeAllViews();
             for (PoolSyncManager.PoolEntry f : activeFiles) {

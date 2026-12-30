@@ -71,6 +71,17 @@ public class PoolSyncManager {
         }
     }
 
+    public static class DiscoveredPool {
+        public String id;
+        public String name;
+        public String fromDeviceId;
+        public String fromName;
+        public String syncMode;
+        public List<String> tags = new ArrayList<>();
+        public int fileCount;
+        public long totalBytes;
+    }
+
     private static class PeerCursor {
         String sessionId = "";
         long rev = 0;
@@ -92,7 +103,12 @@ public class PoolSyncManager {
     private final ConfigStore config;
     private final DiscoveryManager discovery;
     private final Listener listener;
+    private final String poolId;
+    private final boolean isRoot;
     private final File stateFile;
+    private final Map<String, PoolSyncManager> subPools = new ConcurrentHashMap<>();
+    private final Map<String, DiscoveredPool> discoveredPools = new ConcurrentHashMap<>();
+    private volatile String activePoolId = "default";
     private final Map<String, PoolEntry> entries = new ConcurrentHashMap<>();
     private final Map<String, PeerCursor> peerCursors = new ConcurrentHashMap<>();
     private final AtomicBoolean syncing = new AtomicBoolean(false);
@@ -103,20 +119,125 @@ public class PoolSyncManager {
     private volatile String lastStatus = "Idle";
 
     public PoolSyncManager(Context ctx, ConfigStore config, DiscoveryManager discovery, Listener listener) {
+        this(ctx, config, discovery, listener, "default", true);
+    }
+
+    private PoolSyncManager(Context ctx, ConfigStore config, DiscoveryManager discovery, Listener listener, String poolId, boolean isRoot) {
         this.ctx = ctx.getApplicationContext();
         this.config = config;
         this.discovery = discovery;
         this.listener = listener;
-        this.stateFile = new File(this.ctx.getFilesDir(), "pool-state.json");
+        this.poolId = ConfigStore.normalizePoolId(poolId);
+        this.isRoot = isRoot;
+        String fname = "default".equals(this.poolId) ? "pool-state.json" : ("pool-state-" + this.poolId + ".json");
+        this.stateFile = new File(this.ctx.getFilesDir(), fname);
         loadState();
+        if (isRoot) {
+            subPools.put("default", this);
+            syncSubPoolsWithConfig();
+        }
+    }
+
+    public void syncSubPoolsWithConfig() {
+        if (!isRoot) return;
+        List<ConfigStore.PoolConfig> configured = config.getPools();
+        Set<String> active = new HashSet<>();
+        for (ConfigStore.PoolConfig pc : configured) {
+            active.add(pc.id);
+            discoveredPools.remove(pc.id);
+            if (!"default".equals(pc.id) && !subPools.containsKey(pc.id)) {
+                subPools.put(pc.id, new PoolSyncManager(ctx, config, discovery, null, pc.id, false));
+            }
+        }
+        for (String id : new ArrayList<>(subPools.keySet())) {
+            if (!"default".equals(id) && !active.contains(id)) {
+                subPools.remove(id);
+            }
+        }
+    }
+
+    public String getActivePoolId() {
+        if (config.getPool(activePoolId) == null) activePoolId = "default";
+        return activePoolId;
+    }
+
+    public void setActivePoolId(String id) {
+        String clean = ConfigStore.normalizePoolId(id);
+        if (config.getPool(clean) != null) {
+            activePoolId = clean;
+            emitStatus();
+        }
+    }
+
+    public PoolSyncManager getPoolManager(String id) {
+        if (!isRoot) return this;
+        syncSubPoolsWithConfig();
+        String clean = ConfigStore.normalizePoolId(id);
+        return subPools.get(clean);
+    }
+
+    public List<DiscoveredPool> getDiscoveredPools() {
+        return new ArrayList<>(discoveredPools.values());
+    }
+
+    private ConfigStore.PoolConfig getPoolConfig() {
+        ConfigStore.PoolConfig pc = config.getPool(poolId);
+        if (pc != null) return pc;
+        ConfigStore.PoolConfig fallback = new ConfigStore.PoolConfig();
+        fallback.id = poolId;
+        fallback.name = "default".equals(poolId) ? "Default Pool" : poolId;
+        fallback.enabled = "default".equals(poolId) && config.isPoolSyncEnabled();
+        fallback.treeUri = "default".equals(poolId) ? config.getPoolTreeUri() : "";
+        return fallback;
+    }
+
+    private String poolQueryParam(String prefix) {
+        if ("default".equals(poolId)) return "";
+        try {
+            return prefix + "poolId=" + URLEncoder.encode(poolId, "UTF-8");
+        } catch (Exception e) {
+            return prefix + "poolId=" + poolId;
+        }
+    }
+
+    private boolean isPeerEligible(DiscoveryManager.Peer peer) {
+        if (peer == null || !peer.trusted) return false;
+        ConfigStore.PoolConfig pc = getPoolConfig();
+        if (!pc.enabled) return false;
+        if ("tags".equals(pc.syncMode) && pc.tags != null && !pc.tags.isEmpty()) {
+            for (String t : peer.tags) {
+                if (pc.tags.contains(t)) return true;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    public boolean isPeerAllowedInbound(String deviceId) {
+        ConfigStore.PoolConfig pc = getPoolConfig();
+        if (!pc.enabled) return false;
+        if ("tags".equals(pc.syncMode) && pc.tags != null && !pc.tags.isEmpty()) {
+            Set<String> allTags = new HashSet<>(config.getPeerLocalTags(deviceId));
+            if (discovery != null) {
+                for (DiscoveryManager.Peer p : discovery.listPeers()) {
+                    if (deviceId != null && deviceId.equals(p.deviceId)) {
+                        allTags.addAll(p.tags);
+                        break;
+                    }
+                }
+            }
+            for (String t : pc.tags) {
+                if (allTags.contains(t)) return true;
+            }
+            return false;
+        }
+        return true;
     }
 
     public void start() {
         scheduler = Executors.newSingleThreadScheduledExecutor();
         scheduler.scheduleAtFixedRate(() -> {
-            if (config.isPoolSyncEnabled()) {
-                syncNow();
-            }
+            syncNow();
         }, 3, 10, TimeUnit.SECONDS);
     }
 
@@ -125,7 +246,9 @@ public class PoolSyncManager {
     }
 
     private File getDefaultPoolDir() {
-        File dir = new File(ctx.getExternalFilesDir(null), "lanDrop-Pool");
+        File dir = "default".equals(poolId)
+                ? new File(ctx.getExternalFilesDir(null), "lanDrop-Pool")
+                : new File(new File(ctx.getExternalFilesDir(null), "lanDrop-Pools"), poolId);
         if (!dir.exists()) dir.mkdirs();
         return dir;
     }
@@ -136,8 +259,13 @@ public class PoolSyncManager {
         return dir;
     }
 
+    private String getActiveTreeUri() {
+        ConfigStore.PoolConfig pc = getPoolConfig();
+        return pc.treeUri == null ? "" : pc.treeUri;
+    }
+
     private boolean useSaf() {
-        String uri = config.getPoolTreeUri();
+        String uri = getActiveTreeUri();
         return uri != null && !uri.isEmpty();
     }
 
@@ -168,7 +296,7 @@ public class PoolSyncManager {
         try {
             String raw = null;
             if (useSaf()) {
-                Uri treeUri = Uri.parse(config.getPoolTreeUri());
+                Uri treeUri = Uri.parse(getActiveTreeUri());
                 Uri docUri = findSafChild(treeUri, DocumentsContract.getTreeDocumentId(treeUri), ".landropignore");
                 if (docUri != null) {
                     try (InputStream is = ctx.getContentResolver().openInputStream(docUri)) {
@@ -239,7 +367,7 @@ public class PoolSyncManager {
         boolean changed = false;
         try {
             if (useSaf()) {
-                Uri treeUri = Uri.parse(config.getPoolTreeUri());
+                Uri treeUri = Uri.parse(getActiveTreeUri());
                 String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
                 changed |= scanSafDir(treeUri, rootDocId, "", seen, ignoreRules);
             } else {
@@ -390,14 +518,72 @@ public class PoolSyncManager {
         return changed;
     }
 
-    public JSONObject buildManifestJson() throws Exception {
-        return buildManifestJson(0, "");
+    public JSONObject buildPoolListJson(String callerDeviceId) throws Exception {
+        syncSubPoolsWithConfig();
+        JSONObject root = new JSONObject();
+        root.put("deviceId", config.getDeviceId());
+        root.put("deviceName", config.getDeviceName());
+        JSONArray arr = new JSONArray();
+        for (ConfigStore.PoolConfig pc : config.getPools()) {
+            PoolSyncManager mgr = getPoolManager(pc.id);
+            if (mgr == null || !mgr.isPeerAllowedInbound(callerDeviceId)) continue;
+            mgr.scanLocal();
+            long bytes = 0;
+            int count = 0;
+            for (PoolEntry e : mgr.entries.values()) {
+                if (!e.deleted) { count++; bytes += e.size; }
+            }
+            JSONObject po = new JSONObject();
+            po.put("id", pc.id);
+            po.put("name", pc.name);
+            po.put("enabled", pc.enabled);
+            po.put("syncMode", pc.syncMode);
+            JSONArray ta = new JSONArray();
+            if (pc.tags != null) for (String t : pc.tags) ta.put(t);
+            po.put("tags", ta);
+            po.put("fileCount", count);
+            po.put("totalBytes", bytes);
+            arr.put(po);
+        }
+        root.put("pools", arr);
+        return root;
     }
 
-    public JSONObject buildManifestJson(long sinceRev, String clientSessionId) throws Exception {
+    public JSONObject buildManifestJson(String targetPoolId, String callerDeviceId, long sinceRev, String clientSessionId) throws Exception {
+        PoolSyncManager mgr = getPoolManager(targetPoolId);
+        if (mgr == null || !mgr.isPeerAllowedInbound(callerDeviceId)) {
+            JSONObject dis = new JSONObject();
+            dis.put("enabled", false);
+            dis.put("poolId", targetPoolId);
+            dis.put("files", new JSONArray());
+            return dis;
+        }
+        return mgr.buildSelfManifestJson(sinceRev, clientSessionId);
+    }
+
+    public JSONObject buildChunksJson(String targetPoolId, String callerDeviceId, String rawRelPath) throws Exception {
+        PoolSyncManager mgr = getPoolManager(targetPoolId);
+        if (mgr == null || !mgr.isPeerAllowedInbound(callerDeviceId)) return null;
+        return mgr.buildSelfChunksJson(rawRelPath);
+    }
+
+    public StreamTarget openPoolFileForRead(String targetPoolId, String callerDeviceId, String rawRelPath) throws Exception {
+        PoolSyncManager mgr = getPoolManager(targetPoolId);
+        if (mgr == null || !mgr.isPeerAllowedInbound(callerDeviceId)) return null;
+        return mgr.openPoolFileForRead(rawRelPath);
+    }
+
+    public JSONObject buildManifestJson() throws Exception {
+        return buildSelfManifestJson(0, "");
+    }
+
+    public JSONObject buildSelfManifestJson(long sinceRev, String clientSessionId) throws Exception {
         JSONObject root = new JSONObject();
-        boolean enabled = config.isPoolSyncEnabled();
+        ConfigStore.PoolConfig pc = getPoolConfig();
+        boolean enabled = pc.enabled;
         root.put("enabled", enabled);
+        root.put("poolId", poolId);
+        root.put("poolName", pc.name);
         root.put("protocolVersion", 2);
         root.put("sessionId", sessionId);
         root.put("deviceId", config.getDeviceId());
@@ -433,8 +619,8 @@ public class PoolSyncManager {
         return root;
     }
 
-    public JSONObject buildChunksJson(String rawRelPath) throws Exception {
-        if (!config.isPoolSyncEnabled()) return null;
+    public JSONObject buildSelfChunksJson(String rawRelPath) throws Exception {
+        if (!getPoolConfig().enabled) return null;
         String rel = normalizeRelPath(rawRelPath);
         if (rel == null) return null;
         PoolEntry meta = entries.get(rel);
@@ -474,12 +660,12 @@ public class PoolSyncManager {
     }
 
     public StreamTarget openPoolFileForRead(String rawRelPath) throws Exception {
-        if (!config.isPoolSyncEnabled()) return null;
+        if (!getPoolConfig().enabled) return null;
         String rel = normalizeRelPath(rawRelPath);
         if (rel == null) return null;
         PoolEntry meta = entries.get(rel);
         if (useSaf()) {
-            Uri treeUri = Uri.parse(config.getPoolTreeUri());
+            Uri treeUri = Uri.parse(getActiveTreeUri());
             Uri docUri = findSafDocByRelPath(treeUri, rel);
             if (docUri == null) return null;
             InputStream is = ctx.getContentResolver().openInputStream(docUri);
@@ -500,9 +686,22 @@ public class PoolSyncManager {
     }
 
     public void syncNow() {
-        if (!config.isPoolSyncEnabled()) {
-            lastStatus = "Sync OFF";
+        if (isRoot) {
+            syncSubPoolsWithConfig();
+            for (PoolSyncManager mgr : subPools.values()) {
+                mgr.syncSelf();
+            }
+            discoverPeerPools();
             emitStatus();
+        } else {
+            syncSelf();
+        }
+    }
+
+    private void syncSelf() {
+        if (!getPoolConfig().enabled) {
+            lastStatus = "Sync OFF";
+            if (isRoot) emitStatus();
             return;
         }
         if (!syncing.compareAndSet(false, true)) {
@@ -512,13 +711,13 @@ public class PoolSyncManager {
         try {
             do {
                 pendingSync.set(false);
-                if (!config.isPoolSyncEnabled()) break;
+                if (!getPoolConfig().enabled) break;
                 lastStatus = "Syncing...";
-                emitStatus();
+                if (isRoot) emitStatus();
                 scanLocal();
                 if (discovery != null) {
                     for (DiscoveryManager.Peer p : discovery.listPeers()) {
-                        if (p.trusted) {
+                        if (isPeerEligible(p)) {
                             syncWithPeer(p);
                         }
                     }
@@ -529,8 +728,54 @@ public class PoolSyncManager {
             lastStatus = "Sync error: " + e.getMessage();
         } finally {
             syncing.set(false);
-            emitStatus();
+            if (isRoot) emitStatus();
         }
+    }
+
+    public void discoverPeerPools() {
+        if (!isRoot || discovery == null) return;
+        Set<String> localIds = new HashSet<>();
+        for (ConfigStore.PoolConfig pc : config.getPools()) localIds.add(pc.id);
+        Map<String, DiscoveredPool> found = new HashMap<>();
+
+        for (DiscoveryManager.Peer peer : discovery.listPeers()) {
+            if (!peer.trusted) continue;
+            ConfigStore.TrustedDevice td = config.getTrustedDevice(peer.deviceId);
+            if (td == null || td.outgoingToken == null || td.outgoingToken.isEmpty()) continue;
+            try {
+                SSLContext sc = TlsHelper.createPinningClientSslContext(td.fingerprint);
+                List<String> candidates = new ArrayList<>();
+                if (peer.verifiedHost != null && !peer.verifiedHost.isEmpty()) candidates.add(peer.verifiedHost);
+                if (peer.host != null && !candidates.contains(peer.host)) candidates.add(peer.host);
+                for (String host : candidates) {
+                    try {
+                        JSONObject res = getJson("https://" + host + ":" + peer.port + "/api/pool/list", sc, td.outgoingToken, config.getDeviceId());
+                        JSONArray arr = res.optJSONArray("pools");
+                        if (arr != null) {
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONObject po = arr.getJSONObject(i);
+                                String pid = ConfigStore.normalizePoolId(po.optString("id", ""));
+                                if (pid.isEmpty() || !po.optBoolean("enabled", false) || localIds.contains(pid) || found.containsKey(pid)) continue;
+                                DiscoveredPool dp = new DiscoveredPool();
+                                dp.id = pid;
+                                dp.name = po.optString("name", pid);
+                                dp.fromDeviceId = peer.deviceId;
+                                dp.fromName = peer.name;
+                                dp.syncMode = po.optString("syncMode", "all");
+                                JSONArray ta = po.optJSONArray("tags");
+                                if (ta != null) for (int j = 0; j < ta.length(); j++) dp.tags.add(ta.optString(j, ""));
+                                dp.fileCount = po.optInt("fileCount", 0);
+                                dp.totalBytes = po.optLong("totalBytes", 0);
+                                found.put(pid, dp);
+                            }
+                        }
+                        break;
+                    } catch (Exception ignored) {}
+                }
+            } catch (Exception ignored) {}
+        }
+        discoveredPools.clear();
+        discoveredPools.putAll(found);
     }
 
     private void syncWithPeer(DiscoveryManager.Peer peer) {
@@ -547,9 +792,16 @@ public class PoolSyncManager {
         try {
             SSLContext sc = TlsHelper.createPinningClientSslContext(td.fingerprint);
             PeerCursor cursor = peerCursors.get(peer.deviceId);
-            String query = (cursor != null && cursor.sessionId != null && !cursor.sessionId.isEmpty() && cursor.rev > 0)
-                    ? ("?sinceRev=" + cursor.rev + "&sessionId=" + URLEncoder.encode(cursor.sessionId, "UTF-8"))
-                    : "";
+            StringBuilder qsb = new StringBuilder();
+            if (!"default".equals(poolId)) {
+                qsb.append("?poolId=").append(URLEncoder.encode(poolId, "UTF-8"));
+            }
+            if (cursor != null && cursor.sessionId != null && !cursor.sessionId.isEmpty() && cursor.rev > 0) {
+                qsb.append(qsb.length() == 0 ? "?" : "&")
+                   .append("sinceRev=").append(cursor.rev)
+                   .append("&sessionId=").append(URLEncoder.encode(cursor.sessionId, "UTF-8"));
+            }
+            String query = qsb.toString();
 
             JSONObject manifest = null;
             String activeHost = peer.host;
@@ -697,7 +949,7 @@ public class PoolSyncManager {
                 PeerCursor next = peerCursors.get(peer.deviceId);
                 if (next == null) { next = new PeerCursor(); peerCursors.put(peer.deviceId, next); }
                 next.lastNotifiedLocalRev = currentRev;
-                postEmpty("https://" + activeHost + ":" + peer.port + "/api/pool/notify", sc, td.outgoingToken, config.getDeviceId());
+                postEmpty("https://" + activeHost + ":" + peer.port + "/api/pool/notify" + poolQueryParam("?"), sc, td.outgoingToken, config.getDeviceId());
             }
         } catch (Exception ignored) {}
     }
@@ -712,7 +964,7 @@ public class PoolSyncManager {
                                             PoolEntry localBasis, SSLContext sc, String token, String deviceId,
                                             long updatedAt, String originId, String originName) {
         try {
-            String chunksUrl = "https://" + host + ":" + port + "/api/pool/chunks?path=" + URLEncoder.encode(remoteRel, "UTF-8");
+            String chunksUrl = "https://" + host + ":" + port + "/api/pool/chunks?path=" + URLEncoder.encode(remoteRel, "UTF-8") + poolQueryParam("&");
             JSONObject chunkMeta = getJson(chunksUrl, sc, token, deviceId);
             JSONArray chunksArr = chunkMeta.optJSONArray("chunks");
             String targetSha = chunkMeta.optString("sha256", expectedSha);
@@ -734,7 +986,7 @@ public class PoolSyncManager {
             if (localBasis != null) {
                 String bRel = localBasis.relPath != null ? localBasis.relPath : destRel;
                 if (useSaf()) {
-                    basisSafUri = findSafDocByRelPath(Uri.parse(config.getPoolTreeUri()), bRel);
+                    basisSafUri = findSafDocByRelPath(Uri.parse(getActiveTreeUri()), bRel);
                 } else {
                     File bf = new File(getDefaultPoolDir(), bRel);
                     if (bf.isFile()) basisLocalFile = bf;
@@ -884,7 +1136,7 @@ public class PoolSyncManager {
                                              String expectedSha, String baseSha, SSLContext sc, String token, String deviceId,
                                              long updatedAt, String originId, String originName) {
         try {
-            String url = "https://" + host + ":" + port + "/api/pool/file?path=" + URLEncoder.encode(remoteRel, "UTF-8");
+            String url = "https://" + host + ":" + port + "/api/pool/file?path=" + URLEncoder.encode(remoteRel, "UTF-8") + poolQueryParam("&");
             HttpsURLConnection conn = openConn(url, "GET", sc, 30000);
             conn.setRequestProperty("Authorization", "Bearer " + token);
             conn.setRequestProperty("X-Device-Id", deviceId);
@@ -969,7 +1221,7 @@ public class PoolSyncManager {
     private byte[] fetchFileRange(String host, int port, String remoteRel, long start, long end,
                                   SSLContext sc, String token, String deviceId) {
         try {
-            String url = "https://" + host + ":" + port + "/api/pool/file?path=" + URLEncoder.encode(remoteRel, "UTF-8");
+            String url = "https://" + host + ":" + port + "/api/pool/file?path=" + URLEncoder.encode(remoteRel, "UTF-8") + poolQueryParam("&");
             HttpsURLConnection conn = openConn(url, "GET", sc, 30000);
             conn.setRequestProperty("Authorization", "Bearer " + token);
             conn.setRequestProperty("X-Device-Id", deviceId);
@@ -994,7 +1246,7 @@ public class PoolSyncManager {
     }
 
     private Uri openOrCreateSafTarget(String destRel) throws Exception {
-        Uri treeUri = Uri.parse(config.getPoolTreeUri());
+        Uri treeUri = Uri.parse(getActiveTreeUri());
         String[] segs = destRel.split("/");
         String parentDocId = DocumentsContract.getTreeDocumentId(treeUri);
         for (int i = 0; i < segs.length - 1; i++) {
@@ -1054,6 +1306,10 @@ public class PoolSyncManager {
     }
 
     public void permanentDeleteFile(String rawRelPath) {
+        if (isRoot && !"default".equals(getActivePoolId())) {
+            PoolSyncManager mgr = getPoolManager(getActivePoolId());
+            if (mgr != null) { mgr.permanentDeleteFile(rawRelPath); emitStatus(); return; }
+        }
         String rel = normalizeRelPath(rawRelPath);
         if (rel == null) return;
         permanentDeleteLocalOnly(rel);
@@ -1076,22 +1332,30 @@ public class PoolSyncManager {
         entries.put(rel, e);
         saveState();
         emitStatus();
-        if (config.isPoolSyncEnabled()) {
-            syncNow();
+        if (getPoolConfig().enabled) {
+            syncSelf();
         }
     }
 
     public Uri getViewUriForFile(String rawRelPath) {
+        if (isRoot && !"default".equals(getActivePoolId())) {
+            PoolSyncManager mgr = getPoolManager(getActivePoolId());
+            if (mgr != null) return mgr.getViewUriForFile(rawRelPath);
+        }
         String rel = normalizeRelPath(rawRelPath);
         if (rel == null) return null;
         if (useSaf()) {
-            return findSafDocByRelPath(Uri.parse(config.getPoolTreeUri()), rel);
+            return findSafDocByRelPath(Uri.parse(getActiveTreeUri()), rel);
         }
         File f = new File(getDefaultPoolDir(), rel);
         return f.exists() ? Uri.fromFile(f) : null;
     }
 
     public File getLocalFile(String rawRelPath) {
+        if (isRoot && !"default".equals(getActivePoolId())) {
+            PoolSyncManager mgr = getPoolManager(getActivePoolId());
+            if (mgr != null) return mgr.getLocalFile(rawRelPath);
+        }
         if (useSaf()) return null;
         String rel = normalizeRelPath(rawRelPath);
         if (rel == null) return null;
@@ -1102,7 +1366,7 @@ public class PoolSyncManager {
     private void permanentDeleteLocalOnly(String relPath) {
         try {
             if (useSaf()) {
-                Uri treeUri = Uri.parse(config.getPoolTreeUri());
+                Uri treeUri = Uri.parse(getActiveTreeUri());
                 Uri docUri = findSafDocByRelPath(treeUri, relPath);
                 if (docUri != null) {
                     DocumentsContract.deleteDocument(ctx.getContentResolver(), docUri);
@@ -1117,7 +1381,7 @@ public class PoolSyncManager {
     private void safeTrashLocal(String relPath) {
         try {
             if (useSaf()) {
-                Uri treeUri = Uri.parse(config.getPoolTreeUri());
+                Uri treeUri = Uri.parse(getActiveTreeUri());
                 Uri docUri = findSafDocByRelPath(treeUri, relPath);
                 if (docUri == null) return;
                 String trashDocId = ensureSafSubdir(treeUri, DocumentsContract.getTreeDocumentId(treeUri), ".pool-trash");
@@ -1384,15 +1648,18 @@ public class PoolSyncManager {
     }
 
     public void emitStatus() {
+        if (!isRoot) return;
+        PoolSyncManager activeMgr = getPoolManager(getActivePoolId());
+        if (activeMgr == null) activeMgr = this;
         List<PoolEntry> active = new ArrayList<>();
         long bytes = 0;
-        for (PoolEntry e : entries.values()) {
+        for (PoolEntry e : activeMgr.entries.values()) {
             if (!e.deleted) {
                 active.add(e);
                 bytes += e.size;
             }
         }
         active.sort((a, b) -> Long.compare(b.updatedAt, a.updatedAt));
-        if (listener != null) listener.onPoolUpdated(active, bytes, lastStatus);
+        if (listener != null) listener.onPoolUpdated(active, bytes, activeMgr.lastStatus);
     }
 }

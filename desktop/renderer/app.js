@@ -11,6 +11,7 @@ const state = {
   pendingIncoming: new Map(),
   transfers: new Map(), // key: `${direction}:${transferId}:${fileId}`
   pool: null,
+  activePoolId: 'default',
   secrets: [],
   revealedSecrets: new Map(), // secretId -> { username, password, note, hideAt }
   secretSelectedPeers: new Set(),
@@ -119,7 +120,111 @@ function renderTrusted() {
   }
 }
 
+function normalizeTagInput(raw) {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^#+/, '')
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 24);
+}
+
+function getAllKnownTagGroups() {
+  const map = new Map(); // tag -> paired online peers[]
+  for (const peer of state.peers.filter((p) => p.trusted)) {
+    for (const t of peer.tags || []) {
+      if (!map.has(t)) map.set(t, []);
+      map.get(t).push(peer);
+    }
+  }
+  return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+}
+
+function getAllKnownTagNames() {
+  const set = new Set(state.config && Array.isArray(state.config.deviceTags) ? state.config.deviceTags : []);
+  for (const peer of state.peers) {
+    for (const t of peer.tags || []) set.add(t);
+  }
+  const pools = state.pool && Array.isArray(state.pool.pools) ? state.pool.pools : [];
+  for (const p of pools) {
+    for (const t of p.tags || []) set.add(t);
+  }
+  return Array.from(set).sort();
+}
+
+function renderSelfTags() {
+  const wrap = $('self-tags-list');
+  if (!wrap) return;
+  const tags = (state.config && Array.isArray(state.config.deviceTags)) ? state.config.deviceTags : [];
+  if (!tags.length) {
+    wrap.innerHTML = '<span class="empty-sm" style="font-size:11px">No tags yet (e.g. #work, #personal)</span>';
+    return;
+  }
+  wrap.innerHTML = '';
+  for (const t of tags) {
+    const chip = document.createElement('span');
+    chip.className = 'tag-chip';
+    chip.innerHTML = `#${escapeHtml(t)} <button title="Remove #${escapeHtml(t)}">×</button>`;
+    chip.querySelector('button').addEventListener('click', async () => {
+      const next = tags.filter((x) => x !== t);
+      const res = await window.landrop.setDeviceTags(next);
+      if (state.config) state.config.deviceTags = res.deviceTags || next;
+      renderSelfTags();
+      renderPool();
+      showToast(`Removed #${t} from this device`);
+    });
+    wrap.appendChild(chip);
+  }
+}
+
+function renderDropTagGroups() {
+  const bar = $('drop-tag-groups');
+  if (!bar) return;
+  const groups = getAllKnownTagGroups();
+  if (!groups.length) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  bar.innerHTML = '<span class="tag-group-label">Groups (click or drop file on tag):</span>';
+
+  for (const [tag, members] of groups) {
+    const allSelected = members.length > 0 && members.every((p) => state.selectedPeerIds.has(p.deviceId));
+    const pill = document.createElement('button');
+    pill.className = `tag-group-pill${allSelected ? ' active' : ''}`;
+    pill.textContent = `#${tag} (${members.length})`;
+    pill.title = `Click to select ${members.map((m) => m.name).join(', ')} — or drag files here to send to #${tag}`;
+
+    pill.addEventListener('click', () => {
+      state.userTouchedSelection = true;
+      state.selectedPeerIds = new Set(members.map((m) => m.deviceId));
+      renderPeers();
+      showToast(`Selected #${tag} group (${members.map((m) => m.name).join(', ')})`);
+    });
+
+    // Drop files directly onto a #tag group pill -> send immediately to EVERY online paired device in that group!
+    pill.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      pill.classList.add('drag-over');
+    });
+    pill.addEventListener('dragleave', () => pill.classList.remove('drag-over'));
+    pill.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      pill.classList.remove('drag-over');
+      const paths = extractDroppedPaths(e.dataTransfer);
+      if (paths.length && members.length) {
+        await triggerSendMany(members, paths);
+      }
+    });
+
+    bar.appendChild(pill);
+  }
+}
+
 function renderPeers() {
+  renderDropTagGroups();
   const grid = $('peers-grid');
   if (!state.peers.length) {
     grid.innerHTML = `
@@ -162,6 +267,11 @@ function renderPeers() {
           ${peer.source === 'tailscale' ? 'Tailscale / VPN' : peer.source.toUpperCase()}
         </span>
       </div>
+      <div class="tag-chips peer-tags-row" style="margin-bottom:0">
+        ${(peer.selfTags || []).map((t) => `<span class="tag-chip" title="Broadcast by ${escapeHtml(peer.name)}">#${escapeHtml(t)}</span>`).join('')}
+        ${(peer.localTags || []).map((t) => `<span class="tag-chip local" data-rm-local="${escapeHtml(t)}" title="Local tag added on this machine">#${escapeHtml(t)} <button type="button">×</button></span>`).join('')}
+        ${peer.trusted ? '<button type="button" class="tag-add-btn">+ tag</button>' : ''}
+      </div>
       <div>
         ${
           peer.trusted
@@ -171,7 +281,8 @@ function renderPeers() {
       </div>
     `;
 
-    card.addEventListener('click', () => {
+    card.addEventListener('click', (e) => {
+      if (e.target.closest('.peer-tags-row')) return;
       if (!peer.trusted) {
         openPairModal(peer);
         return;
@@ -184,6 +295,39 @@ function renderPeers() {
       }
       renderPeers();
     });
+
+    card.querySelectorAll('.tag-chip.local button').forEach((rmBtn) => {
+      rmBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const tagToRemove = rmBtn.parentElement.dataset.rmLocal;
+        const nextLocal = (peer.localTags || []).filter((x) => x !== tagToRemove);
+        const res = await window.landrop.setPeerLocalTags(peer.deviceId, nextLocal);
+        state.peers = res.peers || state.peers;
+        if (res.pool) state.pool = res.pool;
+        renderPeers();
+        renderPool();
+        renderSecrets();
+        showToast(`Removed #${tagToRemove} from ${peer.name}`);
+      });
+    });
+
+    const addTagBtn = card.querySelector('.tag-add-btn');
+    if (addTagBtn) {
+      addTagBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const raw = window.prompt(`Add a local tag to ${peer.name} (e.g. work, studio, phones):`);
+        const clean = normalizeTagInput(raw);
+        if (!clean) return;
+        const nextLocal = Array.from(new Set([...(peer.localTags || []), clean]));
+        const res = await window.landrop.setPeerLocalTags(peer.deviceId, nextLocal);
+        state.peers = res.peers || state.peers;
+        if (res.pool) state.pool = res.pool;
+        renderPeers();
+        renderPool();
+        renderSecrets();
+        showToast(`Tagged ${peer.name} with #${clean}`);
+      });
+    }
 
     const pairBtn = card.querySelector('.pair-btn');
     if (pairBtn) {
@@ -458,23 +602,155 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+function getPoolsList() {
+  if (!state.pool) return [];
+  if (Array.isArray(state.pool.pools) && state.pool.pools.length) return state.pool.pools;
+  return [{ ...state.pool, id: state.pool.id || 'default', name: state.pool.name || 'Default Pool', syncMode: state.pool.syncMode || 'all', tags: state.pool.tags || [] }];
+}
+
+function getActivePool() {
+  const list = getPoolsList();
+  if (!list.length) return null;
+  const found = list.find((p) => p.id === state.activePoolId);
+  if (found) return found;
+  state.activePoolId = list[0].id;
+  return list[0];
+}
+
 function renderPool() {
-  const pool = state.pool;
+  const allPools = getPoolsList();
+  const pool = getActivePool();
   if (!pool) return;
+
+  const enabledPools = allPools.filter((p) => p.enabled);
+  const anySyncing = allPools.some((p) => p.syncing);
+  const totalFilesAll = enabledPools.reduce((s, p) => s + (p.files ? p.files.length : 0), 0);
 
   const badge = $('pool-tab-badge');
   if (badge) {
-    badge.textContent = pool.syncing ? 'SYNCING' : pool.enabled ? `ON · ${pool.files.length}` : 'OFF';
-    badge.className = `tab-badge${pool.enabled ? ' on' : ''}`;
+    badge.textContent = anySyncing
+      ? 'SYNCING'
+      : enabledPools.length > 1
+        ? `${enabledPools.length} ON`
+        : enabledPools.length === 1
+          ? `ON · ${totalFilesAll}`
+          : 'OFF';
+    badge.className = `tab-badge${enabledPools.length > 0 ? ' on' : ''}`;
   }
+
+  // Render Pool Switcher Pills
+  const pillsBar = $('pool-pills-bar');
+  if (pillsBar) {
+    pillsBar.innerHTML = '';
+    for (const p of allPools) {
+      const btn = document.createElement('button');
+      btn.className = `pool-pill${p.id === pool.id ? ' active' : ''}`;
+      const scopeTxt =
+        p.syncMode === 'tags' && p.tags && p.tags.length
+          ? p.tags.map((t) => `#${t}`).join(' ')
+          : 'All Paired';
+      btn.innerHTML = `
+        <span class="pool-dot${p.enabled ? ' on' : ''}"></span>
+        <span class="pool-pill-meta">
+          <strong>${escapeHtml(p.name || p.id)}</strong>
+          <small>${escapeHtml(scopeTxt)} · ${(p.files || []).length} file${(p.files || []).length === 1 ? '' : 's'}</small>
+        </span>
+      `;
+      btn.addEventListener('click', () => {
+        state.activePoolId = p.id;
+        renderPool();
+      });
+      pillsBar.appendChild(btn);
+    }
+  }
+
+  // Active Pool header & config
+  if ($('active-pool-title')) $('active-pool-title').textContent = pool.name || 'Default Pool';
+  if ($('active-pool-id-pill')) $('active-pool-id-pill').textContent = `id: ${pool.id}`;
+  if ($('btn-delete-pool')) $('btn-delete-pool').classList.toggle('hidden', pool.id === 'default');
+  if ($('pool-files-heading')) $('pool-files-heading').textContent = `Files in ${pool.name || 'Pool'}`;
 
   $('toggle-pool-sync').checked = Boolean(pool.enabled);
   $('pool-sync-label').textContent = pool.enabled ? '● Sync ON' : '○ Sync OFF';
-  $('pool-folder-path').textContent = pool.poolFolder || '—';
-  $('pool-folder-path').title = pool.poolFolder || '';
-  $('pool-stats-pill').textContent = `${pool.files.length} file${pool.files.length === 1 ? '' : 's'} · ${formatBytes(pool.totalBytes)}`;
+  $('pool-folder-path').textContent = pool.poolFolder || pool.folder || '—';
+  $('pool-folder-path').title = pool.poolFolder || pool.folder || '';
+  $('pool-stats-pill').textContent = `${(pool.files || []).length} file${(pool.files || []).length === 1 ? '' : 's'} · ${formatBytes(pool.totalBytes)}`;
 
-  // Pool Peers list (all paired peers with include/exclude checkboxes)
+  // Tag-Based Sync Scope controls
+  const isTagMode = pool.syncMode === 'tags';
+  if ($('btn-scope-all')) $('btn-scope-all').classList.toggle('active', !isTagMode);
+  if ($('btn-scope-tags')) $('btn-scope-tags').classList.toggle('active', isTagMode);
+  const scopeWrap = $('pool-scope-tags-wrap');
+  if (scopeWrap) {
+    scopeWrap.classList.toggle('hidden', !isTagMode);
+    if (isTagMode) {
+      const knownTags = getAllKnownTagNames();
+      const poolTags = new Set(pool.tags || []);
+      scopeWrap.innerHTML = '';
+      for (const t of knownTags) {
+        const tb = document.createElement('button');
+        tb.className = `scope-tag-toggle${poolTags.has(t) ? ' active' : ''}`;
+        tb.textContent = `#${t}`;
+        tb.addEventListener('click', async () => {
+          const next = new Set(pool.tags || []);
+          if (next.has(t)) next.delete(t);
+          else next.add(t);
+          state.pool = await window.landrop.poolUpdate(pool.id, { syncMode: 'tags', tags: Array.from(next) });
+          renderPool();
+        });
+        scopeWrap.appendChild(tb);
+      }
+      const addCustom = document.createElement('button');
+      addCustom.className = 'tag-add-btn';
+      addCustom.textContent = '+ tag';
+      addCustom.addEventListener('click', async () => {
+        const raw = window.prompt('Add tag for this pool (e.g. work, studio):');
+        const clean = normalizeTagInput(raw);
+        if (!clean) return;
+        const next = Array.from(new Set([...(pool.tags || []), clean]));
+        state.pool = await window.landrop.poolUpdate(pool.id, { syncMode: 'tags', tags: next });
+        renderPool();
+      });
+      scopeWrap.appendChild(addCustom);
+    }
+  }
+
+  // Discovered Peer Pools (Auto-discovered 1-click Join)
+  const discovered = (state.pool && Array.isArray(state.pool.discoveredPools)) ? state.pool.discoveredPools : [];
+  const discSection = $('discovered-pools-section');
+  const discList = $('discovered-pools-list');
+  if (discSection && discList) {
+    discSection.classList.toggle('hidden', discovered.length === 0);
+    if ($('discovered-pools-pill')) $('discovered-pools-pill').textContent = `${discovered.length} available`;
+    discList.innerHTML = '';
+    for (const dp of discovered) {
+      const row = document.createElement('div');
+      row.className = 'transfer-row';
+      const tagBadges = (dp.tags || []).map((t) => `<span class="tag-chip">#${escapeHtml(t)}</span>`).join(' ');
+      row.innerHTML = `
+        <div class="transfer-top">
+          <div>
+            <strong>${escapeHtml(dp.name || dp.id)}</strong>
+            <span class="peer-sub"> · from ${escapeHtml(dp.fromName || 'peer')} · ${dp.fileCount || 0} file(s) (${formatBytes(dp.totalBytes || 0)})</span>
+            ${tagBadges ? `<div class="tag-chips" style="margin:4px 0 0">${tagBadges}</div>` : ''}
+          </div>
+          <button class="btn-primary btn-sm btn-join-pool">Join &amp; Pick Folder</button>
+        </div>
+      `;
+      row.querySelector('.btn-join-pool').addEventListener('click', async () => {
+        const updated = await window.landrop.poolJoin(dp);
+        if (updated) {
+          state.pool = updated;
+          state.activePoolId = dp.id;
+          renderPool();
+          showToast(`Joined "${dp.name || dp.id}" — syncing now!`);
+        }
+      });
+      discList.appendChild(row);
+    }
+  }
+
+  // Pool Peers list (paired peers matching this pool's tag scope)
   const peersEl = $('pool-peers-list');
   const pairedPeers = state.peers.filter((p) => p.trusted);
   const excluded = new Set(pool.excludedPeers || []);
@@ -487,38 +763,43 @@ function renderPool() {
     for (const peer of pairedPeers) {
       const st = statusMap.get(peer.deviceId);
       const isIncluded = !excluded.has(peer.deviceId);
-      const statusText = !isIncluded
-        ? 'Excluded'
-        : !st
-          ? 'Waiting…'
-          : st.status === 'synced'
-            ? '● Up to date'
-            : st.status === 'syncing'
-              ? '↻ Syncing…'
-              : st.status === 'paused'
-                ? 'Peer Sync OFF'
-                : st.status === 'error'
-                  ? `Error: ${st.error || 'failed'}`
-                  : 'Offline';
+      const matchesTags =
+        !isTagMode ||
+        !(pool.tags && pool.tags.length) ||
+        (peer.tags || []).some((t) => pool.tags.includes(t));
+
+      const statusText = !matchesTags
+        ? 'Tag not matched'
+        : !isIncluded
+          ? 'Excluded'
+          : !st
+            ? 'Waiting…'
+            : st.status === 'synced'
+              ? '● Up to date'
+              : st.status === 'syncing'
+                ? '↻ Syncing…'
+                : st.status === 'paused'
+                  ? 'Not joined / OFF'
+                  : st.status === 'error'
+                    ? `Error: ${st.error || 'failed'}`
+                    : 'Offline';
 
       const label = document.createElement('label');
       label.className = 'pool-peer-chip';
+      if (!matchesTags) label.style.opacity = '0.55';
       label.innerHTML = `
         <div>
           <strong>${escapeHtml(peer.name)}</strong>
           <div class="peer-sub">${escapeHtml(peer.platform)} · ${escapeHtml(statusText)}</div>
         </div>
-        <input type="checkbox" ${isIncluded ? 'checked' : ''} />
+        <input type="checkbox" ${isIncluded && matchesTags ? 'checked' : ''} ${!matchesTags ? 'disabled' : ''} />
       `;
       label.querySelector('input').addEventListener('change', async (e) => {
         const nextExcluded = new Set(pool.excludedPeers || []);
         if (e.target.checked) nextExcluded.delete(peer.deviceId);
         else nextExcluded.add(peer.deviceId);
-        const res = await window.landrop.updateSettings({ poolExcludedPeers: Array.from(nextExcluded) });
-        if (res && res.pool) {
-          state.pool = res.pool;
-          renderPool();
-        }
+        state.pool = await window.landrop.poolUpdate(pool.id, { excludedPeers: Array.from(nextExcluded) });
+        renderPool();
       });
       peersEl.appendChild(label);
     }
@@ -552,11 +833,12 @@ function renderPool() {
 
   // Pool Files list
   const filesEl = $('pool-files-list');
-  if (!pool.files.length) {
+  const files = pool.files || [];
+  if (!files.length) {
     filesEl.innerHTML = '<div class="empty-sm">Pool folder is empty. Enable Sync and add files to share across your devices.</div>';
   } else {
     filesEl.innerHTML = '';
-    for (const f of pool.files) {
+    for (const f of files) {
       const row = document.createElement('div');
       row.className = 'transfer-row';
       row.innerHTML = `
@@ -573,13 +855,13 @@ function renderPool() {
         </div>
       `;
       row.querySelector('.pool-show-btn').addEventListener('click', () => {
-        window.landrop.poolRevealFile(f.relPath);
+        window.landrop.poolRevealFile(f.relPath, pool.id);
       });
       row.querySelector('.pool-del-btn').addEventListener('click', async () => {
-        if (!window.confirm(`Permanently delete "${f.relPath}" from this machine and all synced devices?`)) {
+        if (!window.confirm(`Permanently delete "${f.relPath}" from "${pool.name}" on this machine and all synced devices?`)) {
           return;
         }
-        const updated = await window.landrop.poolDeleteFile(f.relPath);
+        const updated = await window.landrop.poolDeleteFile(f.relPath, pool.id);
         state.pool = updated;
         renderPool();
         showToast(`Permanently deleted "${f.relPath}" across synced devices`);
@@ -601,6 +883,25 @@ function renderSecrets() {
   if (badge) {
     badge.textContent = String(state.secrets.length);
     badge.className = `tab-badge${state.secrets.length > 0 ? ' on' : ''}`;
+  }
+
+  // Tag group quick-select for Secrets
+  const secTagWrap = $('secret-tag-groups');
+  if (secTagWrap) {
+    const groups = getAllKnownTagGroups();
+    secTagWrap.classList.toggle('hidden', groups.length === 0);
+    secTagWrap.innerHTML = '';
+    for (const [tag, members] of groups) {
+      const btn = document.createElement('button');
+      btn.className = 'tag-group-pill';
+      btn.textContent = `#${tag} (${members.length})`;
+      btn.addEventListener('click', () => {
+        state.secretSelectedPeers = new Set(members.map((m) => m.deviceId));
+        renderSecrets();
+        showToast(`Selected #${tag} group for secret`);
+      });
+      secTagWrap.appendChild(btn);
+    }
   }
 
   // Target device pills for composing a secret
@@ -775,6 +1076,7 @@ async function init() {
 
   renderBindSelect(initial.addresses, initial.bindAddress || initial.config.bindAddress || '0.0.0.0');
   renderAddresses(initial.addresses, initial.port);
+  renderSelfTags();
   renderTrusted();
   renderPeers();
   renderPool();
@@ -1222,34 +1524,141 @@ async function init() {
     }
   });
 
-  $('toggle-pool-sync').addEventListener('change', async (e) => {
-    const enabled = e.target.checked;
-    const res = await window.landrop.updateSettings({ poolSyncEnabled: enabled });
-    if (res && res.pool) state.pool = res.pool;
+  // Self Device Tags actions
+  const addSelfTag = async () => {
+    const inp = $('self-tag-input');
+    const clean = normalizeTagInput(inp.value);
+    if (!clean) return;
+    const current = (state.config && Array.isArray(state.config.deviceTags)) ? state.config.deviceTags : [];
+    if (current.includes(clean)) {
+      inp.value = '';
+      return;
+    }
+    const res = await window.landrop.setDeviceTags([...current, clean]);
+    if (state.config) state.config.deviceTags = res.deviceTags || [...current, clean];
+    inp.value = '';
+    renderSelfTags();
     renderPool();
-    showToast(enabled ? 'Pool Sync enabled' : 'Pool Sync paused');
+    showToast(`Added tag #${clean} (broadcast to peers)`);
+  };
+  if ($('btn-add-self-tag')) $('btn-add-self-tag').addEventListener('click', addSelfTag);
+  if ($('self-tag-input')) {
+    $('self-tag-input').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') addSelfTag();
+    });
+  }
+
+  // Multi-Pool creation & management actions
+  if ($('btn-new-pool-toggle')) {
+    $('btn-new-pool-toggle').addEventListener('click', () => $('new-pool-form').classList.toggle('hidden'));
+  }
+  if ($('btn-new-pool-cancel')) {
+    $('btn-new-pool-cancel').addEventListener('click', () => $('new-pool-form').classList.add('hidden'));
+  }
+  document.querySelectorAll('input[name="np-mode"]').forEach((r) => {
+    r.addEventListener('change', () => {
+      const mode = document.querySelector('input[name="np-mode"]:checked')?.value || 'all';
+      $('new-pool-tags').classList.toggle('hidden', mode !== 'tags');
+    });
+  });
+  if ($('btn-new-pool-browse')) {
+    $('btn-new-pool-browse').addEventListener('click', async () => {
+      const folder = await window.landrop.pickFolder($('new-pool-folder').value.trim() || undefined);
+      if (folder) $('new-pool-folder').value = folder;
+    });
+  }
+  if ($('btn-new-pool-create')) {
+    $('btn-new-pool-create').addEventListener('click', async () => {
+      const name = $('new-pool-name').value.trim() || 'New Pool';
+      const folder = $('new-pool-folder').value.trim();
+      const mode = document.querySelector('input[name="np-mode"]:checked')?.value || 'all';
+      const tags = $('new-pool-tags').value.split(',').map(normalizeTagInput).filter(Boolean);
+      const updated = await window.landrop.poolCreate({ name, folder, enabled: true, syncMode: mode, tags });
+      state.pool = updated;
+      const list = getPoolsList();
+      if (list.length) state.activePoolId = list[list.length - 1].id;
+      $('new-pool-name').value = '';
+      $('new-pool-folder').value = '';
+      $('new-pool-tags').value = '';
+      $('new-pool-form').classList.add('hidden');
+      renderPool();
+      showToast(`Created sync pool "${name}"`);
+    });
+  }
+  if ($('btn-discover-pools')) {
+    $('btn-discover-pools').addEventListener('click', async () => {
+      state.pool = await window.landrop.poolDiscover();
+      renderPool();
+      const cnt = (state.pool && state.pool.discoveredPools ? state.pool.discoveredPools.length : 0);
+      showToast(cnt ? `Found ${cnt} peer pool(s) ready to join` : 'No new peer pools found');
+    });
+  }
+  if ($('btn-scope-all')) {
+    $('btn-scope-all').addEventListener('click', async () => {
+      const p = getActivePool();
+      if (!p) return;
+      state.pool = await window.landrop.poolUpdate(p.id, { syncMode: 'all' });
+      renderPool();
+    });
+  }
+  if ($('btn-scope-tags')) {
+    $('btn-scope-tags').addEventListener('click', async () => {
+      const p = getActivePool();
+      if (!p) return;
+      state.pool = await window.landrop.poolUpdate(p.id, { syncMode: 'tags' });
+      renderPool();
+    });
+  }
+  if ($('btn-delete-pool')) {
+    $('btn-delete-pool').addEventListener('click', async () => {
+      const p = getActivePool();
+      if (!p || p.id === 'default') return;
+      if (!window.confirm(`Remove sync pool "${p.name}"? (Your local files on disk will NOT be deleted.)`)) return;
+      state.pool = await window.landrop.poolDelete(p.id);
+      state.activePoolId = 'default';
+      renderPool();
+      showToast(`Removed pool "${p.name}"`);
+    });
+  }
+
+  $('toggle-pool-sync').addEventListener('change', async (e) => {
+    const p = getActivePool();
+    if (!p) return;
+    const enabled = e.target.checked;
+    state.pool = await window.landrop.poolUpdate(p.id, { enabled });
+    renderPool();
+    showToast(`${p.name}: ${enabled ? 'Sync enabled' : 'Sync paused'}`);
   });
 
   $('btn-choose-pool-folder').addEventListener('click', async () => {
-    const updated = await window.landrop.choosePoolFolder();
+    const p = getActivePool();
+    if (!p) return;
+    const updated = await window.landrop.choosePoolFolder(p.id);
     if (updated) {
       state.pool = updated;
       renderPool();
-      showToast('Pool folder updated');
+      showToast(`${p.name} folder updated`);
     }
   });
 
-  $('btn-open-pool-folder').addEventListener('click', () => window.landrop.openPoolFolder());
+  $('btn-open-pool-folder').addEventListener('click', () => {
+    const p = getActivePool();
+    if (p) window.landrop.openPoolFolder(p.id);
+  });
 
   $('btn-pool-sync-now').addEventListener('click', async () => {
-    const updated = await window.landrop.poolSyncNow();
+    const p = getActivePool();
+    if (!p) return;
+    const updated = await window.landrop.poolSyncNow(p.id);
     state.pool = updated;
     renderPool();
-    showToast('Pool sync complete');
+    showToast(`${p.name} sync complete`);
   });
 
   $('btn-pool-add-files').addEventListener('click', async () => {
-    const updated = await window.landrop.poolAddFiles([]);
+    const p = getActivePool();
+    if (!p) return;
+    const updated = await window.landrop.poolAddFiles([], p.id);
     state.pool = updated;
     renderPool();
   });
@@ -1264,11 +1673,12 @@ async function init() {
     e.preventDefault();
     poolDropZone.classList.remove('drag-over');
     const paths = extractDroppedPaths(e.dataTransfer);
-    if (paths.length) {
-      const updated = await window.landrop.poolAddFiles(paths);
+    const p = getActivePool();
+    if (paths.length && p) {
+      const updated = await window.landrop.poolAddFiles(paths, p.id);
       state.pool = updated;
       renderPool();
-      showToast(`Added ${paths.length} item(s) to Pool`);
+      showToast(`Added ${paths.length} item(s) to ${p.name}`);
     }
   });
 }

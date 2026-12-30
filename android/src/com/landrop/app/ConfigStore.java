@@ -32,6 +32,39 @@ public class ConfigStore {
         public String label;
     }
 
+    public static class PoolConfig {
+        public String id = "default";
+        public String name = "Default Pool";
+        public String treeUri = "";
+        public String folderLabel = "App Storage / lanDrop-Pool (Default)";
+        public boolean enabled = false;
+        public String syncMode = "all"; // all | tags
+        public List<String> tags = new ArrayList<>();
+    }
+
+    public static String normalizeTag(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim().toLowerCase().replaceAll("^#+", "").replaceAll("[^a-z0-9_-]", "");
+        return s.length() > 24 ? s.substring(0, 24) : s;
+    }
+
+    public static List<String> normalizeTags(List<String> list) {
+        List<String> out = new ArrayList<>();
+        if (list == null) return out;
+        for (String item : list) {
+            String clean = normalizeTag(item);
+            if (!clean.isEmpty() && !out.contains(clean)) out.add(clean);
+        }
+        return out;
+    }
+
+    public static String normalizePoolId(String raw) {
+        if (raw == null) return "default";
+        String s = raw.trim().toLowerCase().replaceAll("[^a-z0-9_-]+", "-").replaceAll("^-+|-+$", "");
+        if (s.length() > 40) s = s.substring(0, 40);
+        return s.isEmpty() ? "default" : s;
+    }
+
     public ConfigStore(Context ctx) {
         this.prefs = ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         if (!prefs.contains("deviceId")) {
@@ -113,6 +146,161 @@ public class ConfigStore {
                 .putString("poolTreeUri", uri == null ? "" : uri)
                 .putString("poolFolderLabel", label == null ? "App Storage / lanDrop-Pool (Default)" : label)
                 .apply();
+        PoolConfig def = getPool("default");
+        if (def != null) {
+            def.treeUri = uri == null ? "" : uri;
+            def.folderLabel = label == null ? "App Storage / lanDrop-Pool (Default)" : label;
+            upsertPool(def);
+        }
+    }
+
+    public synchronized List<String> getDeviceTags() {
+        List<String> out = new ArrayList<>();
+        try {
+            JSONArray arr = new JSONArray(prefs.getString("deviceTags", "[]"));
+            for (int i = 0; i < arr.length(); i++) {
+                String t = normalizeTag(arr.optString(i, ""));
+                if (!t.isEmpty() && !out.contains(t)) out.add(t);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    public synchronized void setDeviceTags(List<String> tags) {
+        JSONArray arr = new JSONArray();
+        for (String t : normalizeTags(tags)) arr.put(t);
+        prefs.edit().putString("deviceTags", arr.toString()).apply();
+    }
+
+    public synchronized List<String> getPeerLocalTags(String deviceId) {
+        List<String> out = new ArrayList<>();
+        if (deviceId == null || deviceId.isEmpty()) return out;
+        try {
+            JSONObject map = new JSONObject(prefs.getString("peerLocalTags", "{}"));
+            JSONArray arr = map.optJSONArray(deviceId);
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    String t = normalizeTag(arr.optString(i, ""));
+                    if (!t.isEmpty() && !out.contains(t)) out.add(t);
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    public synchronized void setPeerLocalTags(String deviceId, List<String> tags) {
+        if (deviceId == null || deviceId.isEmpty()) return;
+        try {
+            JSONObject map = new JSONObject(prefs.getString("peerLocalTags", "{}"));
+            List<String> clean = normalizeTags(tags);
+            if (clean.isEmpty()) {
+                map.remove(deviceId);
+            } else {
+                JSONArray arr = new JSONArray();
+                for (String t : clean) arr.put(t);
+                map.put(deviceId, arr);
+            }
+            prefs.edit().putString("peerLocalTags", map.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    public synchronized List<PoolConfig> getPools() {
+        List<PoolConfig> list = new ArrayList<>();
+        boolean hasDefault = false;
+        try {
+            JSONArray arr = new JSONArray(prefs.getString("pools_v3", "[]"));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.getJSONObject(i);
+                PoolConfig p = new PoolConfig();
+                p.id = normalizePoolId(o.optString("id", "default"));
+                p.name = o.optString("name", "default".equals(p.id) ? "Default Pool" : p.id);
+                p.treeUri = o.optString("treeUri", "");
+                p.folderLabel = o.optString("folderLabel", "App Storage / lanDrop-Pool/" + p.id);
+                p.enabled = o.optBoolean("enabled", false);
+                p.syncMode = "tags".equals(o.optString("syncMode", "all")) ? "tags" : "all";
+                JSONArray tArr = o.optJSONArray("tags");
+                if (tArr != null) {
+                    List<String> tl = new ArrayList<>();
+                    for (int j = 0; j < tArr.length(); j++) tl.add(tArr.optString(j, ""));
+                    p.tags = normalizeTags(tl);
+                }
+                if ("default".equals(p.id)) hasDefault = true;
+                list.add(p);
+            }
+        } catch (Exception ignored) {}
+        if (!hasDefault) {
+            PoolConfig def = new PoolConfig();
+            def.id = "default";
+            def.name = "Default Pool";
+            def.treeUri = getPoolTreeUri();
+            def.folderLabel = getPoolFolderLabel();
+            def.enabled = isPoolSyncEnabled();
+            def.syncMode = "all";
+            list.add(0, def);
+        }
+        return list;
+    }
+
+    public synchronized PoolConfig getPool(String poolId) {
+        String id = normalizePoolId(poolId);
+        for (PoolConfig p : getPools()) {
+            if (id.equals(p.id)) return p;
+        }
+        return null;
+    }
+
+    public synchronized void upsertPool(PoolConfig pool) {
+        if (pool == null) return;
+        pool.id = normalizePoolId(pool.id);
+        pool.tags = normalizeTags(pool.tags);
+        List<PoolConfig> all = getPools();
+        boolean replaced = false;
+        for (int i = 0; i < all.size(); i++) {
+            if (pool.id.equals(all.get(i).id)) {
+                all.set(i, pool);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) all.add(pool);
+        savePools(all);
+        if ("default".equals(pool.id)) {
+            prefs.edit()
+                    .putBoolean("poolSyncEnabled", pool.enabled)
+                    .putString("poolTreeUri", pool.treeUri == null ? "" : pool.treeUri)
+                    .putString("poolFolderLabel", pool.folderLabel == null ? "App Storage / lanDrop-Pool (Default)" : pool.folderLabel)
+                    .apply();
+        }
+    }
+
+    public synchronized void removePool(String poolId) {
+        String id = normalizePoolId(poolId);
+        if ("default".equals(id)) return;
+        List<PoolConfig> next = new ArrayList<>();
+        for (PoolConfig p : getPools()) {
+            if (!id.equals(p.id)) next.add(p);
+        }
+        savePools(next);
+    }
+
+    private void savePools(List<PoolConfig> list) {
+        try {
+            JSONArray arr = new JSONArray();
+            for (PoolConfig p : list) {
+                JSONObject o = new JSONObject();
+                o.put("id", p.id);
+                o.put("name", p.name);
+                o.put("treeUri", p.treeUri == null ? "" : p.treeUri);
+                o.put("folderLabel", p.folderLabel == null ? "" : p.folderLabel);
+                o.put("enabled", p.enabled);
+                o.put("syncMode", "tags".equals(p.syncMode) ? "tags" : "all");
+                JSONArray ta = new JSONArray();
+                if (p.tags != null) for (String t : p.tags) ta.put(t);
+                o.put("tags", ta);
+                arr.put(o);
+            }
+            prefs.edit().putString("pools_v3", arr.toString()).apply();
+        } catch (Exception ignored) {}
     }
 
     public synchronized void setTrustedDevice(TrustedDevice dev) {

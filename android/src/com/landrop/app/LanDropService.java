@@ -273,6 +273,9 @@ public class LanDropService extends Service {
                 info.put("name", config.getDeviceName());
                 info.put("platform", "Android");
                 info.put("fingerprint", tls.fingerprint);
+                JSONArray tagArr = new JSONArray();
+                for (String t : config.getDeviceTags()) tagArr.put(t);
+                info.put("tags", tagArr);
                 String bindAddr = config.getBindAddress();
                 info.put("autoAccept", config.isAutoAccept());
                 info.put("bindAddress", bindAddr);
@@ -311,6 +314,11 @@ public class LanDropService extends Service {
                 }
             }
 
+            if ("GET".equals(method) && "/api/pool/list".equals(path)) {
+                handlePoolList(out, headers);
+                return;
+            }
+
             if ("GET".equals(method) && "/api/pool/manifest".equals(path)) {
                 handlePoolManifest(out, headers, query);
                 return;
@@ -327,7 +335,7 @@ public class LanDropService extends Service {
             }
 
             if ("POST".equals(method) && "/api/pool/notify".equals(path)) {
-                handlePoolNotify(out, headers);
+                handlePoolNotify(out, headers, query);
                 return;
             }
 
@@ -384,8 +392,33 @@ public class LanDropService extends Service {
         writeJson(out, 200, resp);
     }
 
+    private static String queryParam(String query, String key) {
+        if (query == null || query.isEmpty()) return "";
+        String prefix = key + "=";
+        for (String kv : query.split("&")) {
+            if (kv.startsWith(prefix)) {
+                try { return java.net.URLDecoder.decode(kv.substring(prefix.length()), "UTF-8"); } catch (Exception ignored) {}
+            }
+        }
+        return "";
+    }
+
+    private void handlePoolList(OutputStream out, Map<String, String> headers) throws Exception {
+        ConfigStore.TrustedDevice sender = authenticate(headers);
+        if (sender == null) {
+            writeJson(out, 401, new JSONObject().put("error", "Unauthorized"));
+            return;
+        }
+        if (poolSync == null) {
+            writeJson(out, 200, new JSONObject().put("deviceId", config.getDeviceId()).put("deviceName", config.getDeviceName()).put("pools", new JSONArray()));
+            return;
+        }
+        writeJson(out, 200, poolSync.buildPoolListJson(sender.deviceId));
+    }
+
     private void handlePoolManifest(OutputStream out, Map<String, String> headers, String query) throws Exception {
-        if (authenticate(headers) == null) {
+        ConfigStore.TrustedDevice sender = authenticate(headers);
+        if (sender == null) {
             writeJson(out, 401, new JSONObject().put("error", "Unauthorized"));
             return;
         }
@@ -393,38 +426,29 @@ public class LanDropService extends Service {
             writeJson(out, 200, new JSONObject().put("enabled", false).put("files", new JSONArray()));
             return;
         }
+        String poolId = queryParam(query, "poolId");
+        if (poolId.isEmpty()) poolId = "default";
         long sinceRev = 0;
-        String sessionId = "";
-        if (query != null && !query.isEmpty()) {
-            for (String kv : query.split("&")) {
-                if (kv.startsWith("sinceRev=")) {
-                    try { sinceRev = Long.parseLong(java.net.URLDecoder.decode(kv.substring(9), "UTF-8")); } catch (Exception ignored) {}
-                } else if (kv.startsWith("sessionId=")) {
-                    sessionId = java.net.URLDecoder.decode(kv.substring(10), "UTF-8");
-                }
-            }
-        }
-        writeJson(out, 200, poolSync.buildManifestJson(sinceRev, sessionId));
+        String sr = queryParam(query, "sinceRev");
+        if (!sr.isEmpty()) { try { sinceRev = Long.parseLong(sr); } catch (Exception ignored) {} }
+        String sessionId = queryParam(query, "sessionId");
+        writeJson(out, 200, poolSync.buildManifestJson(poolId, sender.deviceId, sinceRev, sessionId));
     }
 
     private void handlePoolChunks(OutputStream out, Map<String, String> headers, String query) throws Exception {
-        if (authenticate(headers) == null) {
+        ConfigStore.TrustedDevice sender = authenticate(headers);
+        if (sender == null) {
             writeJson(out, 401, new JSONObject().put("error", "Unauthorized"));
             return;
         }
-        String relPath = "";
-        if (query != null) {
-            for (String kv : query.split("&")) {
-                if (kv.startsWith("path=")) {
-                    relPath = java.net.URLDecoder.decode(kv.substring(5), "UTF-8");
-                }
-            }
-        }
+        String relPath = queryParam(query, "path");
+        String poolId = queryParam(query, "poolId");
+        if (poolId.isEmpty()) poolId = "default";
         if (poolSync == null || relPath.isEmpty()) {
             writeJson(out, 404, new JSONObject().put("error", "Not found"));
             return;
         }
-        JSONObject payload = poolSync.buildChunksJson(relPath);
+        JSONObject payload = poolSync.buildChunksJson(poolId, sender.deviceId, relPath);
         if (payload == null) {
             writeJson(out, 404, new JSONObject().put("error", "Pool file not found"));
             return;
@@ -433,21 +457,19 @@ public class LanDropService extends Service {
     }
 
     private void handlePoolFile(OutputStream out, Map<String, String> headers, String query) throws Exception {
-        if (authenticate(headers) == null) {
+        ConfigStore.TrustedDevice sender = authenticate(headers);
+        if (sender == null) {
             writeJson(out, 401, new JSONObject().put("error", "Unauthorized"));
             return;
         }
-        String relPath = "";
-        for (String kv : query.split("&")) {
-            if (kv.startsWith("path=")) {
-                relPath = java.net.URLDecoder.decode(kv.substring(5), "UTF-8");
-            }
-        }
+        String relPath = queryParam(query, "path");
+        String poolId = queryParam(query, "poolId");
+        if (poolId.isEmpty()) poolId = "default";
         if (poolSync == null || relPath.isEmpty()) {
             writeJson(out, 404, new JSONObject().put("error", "Not found"));
             return;
         }
-        PoolSyncManager.StreamTarget target = poolSync.openPoolFileForRead(relPath);
+        PoolSyncManager.StreamTarget target = poolSync.openPoolFileForRead(poolId, sender.deviceId, relPath);
         if (target == null) {
             writeJson(out, 404, new JSONObject().put("error", "Pool file not found"));
             return;
@@ -526,13 +548,13 @@ public class LanDropService extends Service {
         }
     }
 
-    private void handlePoolNotify(OutputStream out, Map<String, String> headers) throws Exception {
+    private void handlePoolNotify(OutputStream out, Map<String, String> headers, String query) throws Exception {
         if (authenticate(headers) == null) {
             writeJson(out, 401, new JSONObject().put("error", "Unauthorized"));
             return;
         }
         writeJson(out, 200, new JSONObject().put("ok", true));
-        if (poolSync != null && config.isPoolSyncEnabled()) {
+        if (poolSync != null) {
             pool.execute(() -> poolSync.syncNow());
         }
     }

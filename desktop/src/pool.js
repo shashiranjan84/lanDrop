@@ -142,11 +142,15 @@ function makeConflictRelPath(relPath, peerName) {
 }
 
 class PoolSyncManager extends EventEmitter {
-  constructor({ configStore, discovery }) {
+  constructor({ configStore, discovery, poolId = 'default' }) {
     super();
     this.configStore = configStore;
     this.discovery = discovery;
-    this.statePath = path.join(configStore.dataDir, 'pool-state.json');
+    this.poolId = String(poolId || 'default');
+    this.statePath =
+      this.poolId === 'default'
+        ? path.join(configStore.dataDir, 'pool-state.json')
+        : path.join(configStore.dataDir, `pool-state-${this.poolId.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`);
     const loaded = this._loadState();
     this.sessionId = loaded.sessionId;
     this.currentRev = loaded.currentRev;
@@ -210,15 +214,79 @@ class PoolSyncManager extends EventEmitter {
     }
   }
 
+  _getPoolConfig() {
+    if (typeof this.configStore.getPool === 'function') {
+      const found = this.configStore.getPool(this.poolId);
+      if (found) return found;
+    }
+    const cfg = this.configStore.getAll();
+    if (this.poolId === 'default') {
+      return {
+        id: 'default',
+        name: 'Default Pool',
+        folder: cfg.poolFolder,
+        enabled: Boolean(cfg.poolSyncEnabled),
+        syncMode: 'all',
+        tags: [],
+        excludedPeers: Array.isArray(cfg.poolExcludedPeers) ? cfg.poolExcludedPeers : [],
+      };
+    }
+    return {
+      id: this.poolId,
+      name: this.poolId,
+      folder: '',
+      enabled: false,
+      syncMode: 'all',
+      tags: [],
+      excludedPeers: [],
+    };
+  }
+
+  _poolQueryParam(prefix = '?') {
+    if (this.poolId === 'default') return '';
+    return `${prefix}poolId=${encodeURIComponent(this.poolId)}`;
+  }
+
+  isPeerEligible(peer) {
+    if (!peer || !peer.trusted) return false;
+    const pcfg = this._getPoolConfig();
+    if (!pcfg.enabled) return false;
+    const excluded = new Set(pcfg.excludedPeers || []);
+    if (excluded.has(peer.deviceId)) return false;
+    if (pcfg.syncMode === 'tags' && Array.isArray(pcfg.tags) && pcfg.tags.length > 0) {
+      const peerTags = Array.isArray(peer.tags) ? peer.tags : [];
+      return peerTags.some((t) => pcfg.tags.includes(t));
+    }
+    return true;
+  }
+
+  isPeerAllowedInbound(deviceId) {
+    const pcfg = this._getPoolConfig();
+    if (!pcfg.enabled) return false;
+    const excluded = new Set(pcfg.excludedPeers || []);
+    if (excluded.has(deviceId)) return false;
+    if (pcfg.syncMode === 'tags' && Array.isArray(pcfg.tags) && pcfg.tags.length > 0) {
+      const livePeer = this.discovery ? this.discovery.listPeers().find((p) => p.deviceId === deviceId) : null;
+      const localTags = typeof this.configStore.getPeerLocalTags === 'function'
+        ? this.configStore.getPeerLocalTags(deviceId)
+        : [];
+      const allTags = new Set([...(livePeer && Array.isArray(livePeer.tags) ? livePeer.tags : []), ...localTags]);
+      const trusted = this.configStore.getTrustedDevice(deviceId);
+      if (trusted && /web|ios/i.test(trusted.platform || '')) return true;
+      return pcfg.tags.some((t) => allTags.has(t));
+    }
+    return true;
+  }
+
   start() {
     this._setupWatcher();
     this._cleanupStalePartials();
     this.pollTimer = setInterval(() => {
-      if (this.configStore.getAll().poolSyncEnabled) {
+      if (this._getPoolConfig().enabled) {
         this.syncNow().catch(() => {});
       }
     }, 8000);
-    if (this.configStore.getAll().poolSyncEnabled) {
+    if (this._getPoolConfig().enabled) {
       setTimeout(() => this.syncNow().catch(() => {}), 1200);
     }
   }
@@ -232,7 +300,7 @@ class PoolSyncManager extends EventEmitter {
   onConfigChanged() {
     this.peerCursors.clear();
     this._setupWatcher();
-    if (this.configStore.getAll().poolSyncEnabled) {
+    if (this._getPoolConfig().enabled) {
       this.syncNow().catch(() => {});
     } else {
       this._emitState();
@@ -252,11 +320,11 @@ class PoolSyncManager extends EventEmitter {
 
   _setupWatcher() {
     this._closeWatcher();
-    const cfg = this.configStore.getAll();
-    if (!cfg.poolSyncEnabled || !cfg.poolFolder) return;
+    const pcfg = this._getPoolConfig();
+    if (!pcfg.enabled || !pcfg.folder) return;
     try {
-      fs.mkdirSync(cfg.poolFolder, { recursive: true });
-      this.watcher = fs.watch(cfg.poolFolder, { recursive: true }, (_event, filename) => {
+      fs.mkdirSync(pcfg.folder, { recursive: true });
+      this.watcher = fs.watch(pcfg.folder, { recursive: true }, (_event, filename) => {
         if (Date.now() < this.suppressWatchUntil) return;
         if (filename && filename.split(/[\\/]/).some((s) => isIgnoredSegment(s))) return;
         clearTimeout(this.watchDebounce);
@@ -271,7 +339,7 @@ class PoolSyncManager extends EventEmitter {
   }
 
   _cleanupStalePartials(maxAgeMs = 24 * 60 * 60 * 1000) {
-    const poolFolder = this.configStore.getAll().poolFolder;
+    const poolFolder = this._getPoolConfig().folder;
     if (!poolFolder || !fs.existsSync(poolFolder)) return;
     const cutoff = Date.now() - maxAgeMs;
     const walk = (dir) => {
@@ -297,8 +365,19 @@ class PoolSyncManager extends EventEmitter {
   }
 
   async scanLocal() {
+    while (this._scanPromise) {
+      await this._scanPromise;
+    }
+    this._scanPromise = this._doScanLocal().finally(() => {
+      this._scanPromise = null;
+    });
+    return await this._scanPromise;
+  }
+
+  async _doScanLocal() {
     const cfg = this.configStore.getAll();
-    const poolFolder = cfg.poolFolder;
+    const pcfg = this._getPoolConfig();
+    const poolFolder = pcfg.folder;
     if (!poolFolder) return false;
     fs.mkdirSync(poolFolder, { recursive: true });
 
@@ -382,6 +461,9 @@ class PoolSyncManager extends EventEmitter {
       if (!entry.deleted && !seen.has(rel)) {
         // Don't propagate tombstones for files that are now matched by .landropignore
         if (isUserIgnored(rel, false)) continue;
+        // Guard against async race: never tombstone a file that currently exists on disk!
+        const checkPath = resolveSafePoolPath(poolFolder, rel);
+        if (checkPath && fs.existsSync(checkPath.full)) continue;
         this.currentRev += 1;
         entry.deleted = true;
         entry.deletedAt = now;
@@ -403,9 +485,12 @@ class PoolSyncManager extends EventEmitter {
 
   getManifestPayload({ sinceRev = 0, sessionId = '' } = {}) {
     const cfg = this.configStore.getAll();
-    if (!cfg.poolSyncEnabled) {
+    const pcfg = this._getPoolConfig();
+    if (!pcfg.enabled) {
       return {
         enabled: false,
+        poolId: this.poolId,
+        poolName: pcfg.name,
         protocolVersion: 2,
         sessionId: this.sessionId,
         rev: this.currentRev,
@@ -446,6 +531,8 @@ class PoolSyncManager extends EventEmitter {
 
     return {
       enabled: true,
+      poolId: this.poolId,
+      poolName: pcfg.name,
       protocolVersion: 2,
       sessionId: this.sessionId,
       rev: this.currentRev,
@@ -457,9 +544,9 @@ class PoolSyncManager extends EventEmitter {
   }
 
   async getFileChunksPayload(relPath) {
-    const cfg = this.configStore.getAll();
-    if (!cfg.poolSyncEnabled || !cfg.poolFolder) return null;
-    const resolved = resolveSafePoolPath(cfg.poolFolder, relPath);
+    const pcfg = this._getPoolConfig();
+    if (!pcfg.enabled || !pcfg.folder) return null;
+    const resolved = resolveSafePoolPath(pcfg.folder, relPath);
     if (!resolved || !fs.existsSync(resolved.full)) return null;
     const stat = fs.statSync(resolved.full);
     if (!stat.isFile()) return null;
@@ -495,9 +582,9 @@ class PoolSyncManager extends EventEmitter {
   }
 
   getFileStreamInfo(relPath) {
-    const cfg = this.configStore.getAll();
-    if (!cfg.poolSyncEnabled || !cfg.poolFolder) return null;
-    const resolved = resolveSafePoolPath(cfg.poolFolder, relPath);
+    const pcfg = this._getPoolConfig();
+    if (!pcfg.enabled || !pcfg.folder) return null;
+    const resolved = resolveSafePoolPath(pcfg.folder, relPath);
     if (!resolved || !fs.existsSync(resolved.full)) return null;
     const stat = fs.statSync(resolved.full);
     if (!stat.isFile()) return null;
@@ -511,7 +598,7 @@ class PoolSyncManager extends EventEmitter {
   }
 
   getUiState() {
-    const cfg = this.configStore.getAll();
+    const pcfg = this._getPoolConfig();
     const activeFiles = Object.values(this.entries)
       .filter((e) => !e.deleted)
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
@@ -524,9 +611,14 @@ class PoolSyncManager extends EventEmitter {
         hasChunks: Boolean(Array.isArray(e.chunks) && e.chunks.length > 0),
       }));
     return {
-      enabled: Boolean(cfg.poolSyncEnabled),
-      poolFolder: cfg.poolFolder,
-      excludedPeers: Array.isArray(cfg.poolExcludedPeers) ? cfg.poolExcludedPeers : [],
+      id: this.poolId,
+      name: pcfg.name,
+      enabled: Boolean(pcfg.enabled),
+      poolFolder: pcfg.folder,
+      folder: pcfg.folder,
+      syncMode: pcfg.syncMode || 'all',
+      tags: Array.isArray(pcfg.tags) ? pcfg.tags : [],
+      excludedPeers: Array.isArray(pcfg.excludedPeers) ? pcfg.excludedPeers : [],
       files: activeFiles,
       totalBytes: activeFiles.reduce((sum, f) => sum + (f.size || 0), 0),
       peerStatuses: Array.from(this.peerStatuses.values()),
@@ -540,9 +632,9 @@ class PoolSyncManager extends EventEmitter {
   }
 
   async addLocalFilesToPool(filePaths) {
-    const cfg = this.configStore.getAll();
-    if (!cfg.poolFolder) throw new Error('Pool folder not configured');
-    fs.mkdirSync(cfg.poolFolder, { recursive: true });
+    const pcfg = this._getPoolConfig();
+    if (!pcfg.folder) throw new Error('Pool folder not configured');
+    fs.mkdirSync(pcfg.folder, { recursive: true });
     this.suppressWatchUntil = Date.now() + 2000;
 
     for (const src of filePaths || []) {
@@ -550,16 +642,15 @@ class PoolSyncManager extends EventEmitter {
       const stat = fs.statSync(src);
       const base = path.basename(src);
       if (isIgnoredSegment(base)) continue;
-      const dest = path.join(cfg.poolFolder, base);
+      const dest = path.join(pcfg.folder, base);
       if (stat.isFile()) {
-        // Async copy so dropping multi-GB files never freezes the Electron UI
         await fs.promises.copyFile(src, dest);
       } else if (stat.isDirectory()) {
         await fs.promises.cp(src, dest, { recursive: true });
       }
     }
     await this.scanLocal();
-    if (cfg.poolSyncEnabled) {
+    if (pcfg.enabled) {
       await this.syncNow({ notifyPeers: true });
     }
     return this.getUiState();
@@ -567,7 +658,8 @@ class PoolSyncManager extends EventEmitter {
 
   async permanentDeleteLocalFile(relPath) {
     const cfg = this.configStore.getAll();
-    const resolved = resolveSafePoolPath(cfg.poolFolder, relPath);
+    const pcfg = this._getPoolConfig();
+    const resolved = resolveSafePoolPath(pcfg.folder, relPath);
     if (!resolved) return;
     this.suppressWatchUntil = Date.now() + 1500;
     try {
@@ -601,10 +693,10 @@ class PoolSyncManager extends EventEmitter {
   }
 
   async safeTrashLocalFile(relPath) {
-    const cfg = this.configStore.getAll();
-    const resolved = resolveSafePoolPath(cfg.poolFolder, relPath);
+    const pcfg = this._getPoolConfig();
+    const resolved = resolveSafePoolPath(pcfg.folder, relPath);
     if (!resolved || !fs.existsSync(resolved.full)) return;
-    const trashDir = path.join(cfg.poolFolder, '.pool-trash');
+    const trashDir = path.join(pcfg.folder, '.pool-trash');
     fs.mkdirSync(trashDir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const trashDest = path.join(trashDir, `${stamp}_${path.basename(resolved.full)}`);
@@ -618,8 +710,7 @@ class PoolSyncManager extends EventEmitter {
   }
 
   async syncNow({ notifyPeers = false } = {}) {
-    const cfg = this.configStore.getAll();
-    if (!cfg.poolSyncEnabled) return this.getUiState();
+    if (!this._getPoolConfig().enabled) return this.getUiState();
     if (this.syncInFlight && this.inFlightPromise) {
       this.pendingSync = true;
       if (notifyPeers) this.pendingNotify = true;
@@ -636,15 +727,17 @@ class PoolSyncManager extends EventEmitter {
         while (true) {
           this.pendingSync = false;
           this.pendingNotify = false;
-          const curCfg = this.configStore.getAll();
-          if (!curCfg.poolSyncEnabled) break;
+          if (!this._getPoolConfig().enabled) break;
 
           const localChanged = await this.scanLocal();
           const peers = this.discovery ? this.discovery.listPeers() : [];
-          const excluded = new Set(curCfg.poolExcludedPeers || []);
 
-          const eligible = peers.filter((p) => p.trusted && !excluded.has(p.deviceId));
-          await Promise.all(eligible.map((peer) => this._syncWithPeer(peer, wantNotify || localChanged)));
+          const eligible = peers.filter((p) => this.isPeerEligible(p));
+          // Sync peers sequentially within a pool so two peers holding the same file
+          // never race on the same .landrop-part-* staging file or double-download it!
+          for (const peer of eligible) {
+            await this._syncWithPeer(peer, wantNotify || localChanged);
+          }
 
           if (!this.pendingSync) break;
           wantNotify = this.pendingNotify;
@@ -664,6 +757,7 @@ class PoolSyncManager extends EventEmitter {
 
   async _syncWithPeer(peer, notifyAfter = false) {
     const cfg = this.configStore.getAll();
+    const pcfg = this._getPoolConfig();
     const trusted = this.configStore.getTrustedDevice(peer.deviceId);
     if (!trusted || !trusted.outgoingToken) return;
 
@@ -673,10 +767,13 @@ class PoolSyncManager extends EventEmitter {
     };
 
     const cursor = this.peerCursors.get(peer.deviceId) || null;
-    const manifestQuery =
-      cursor && cursor.sessionId && cursor.rev > 0
-        ? `?sinceRev=${encodeURIComponent(cursor.rev)}&sessionId=${encodeURIComponent(cursor.sessionId)}`
-        : '';
+    const qsParts = [];
+    if (this.poolId !== 'default') qsParts.push(`poolId=${encodeURIComponent(this.poolId)}`);
+    if (cursor && cursor.sessionId && cursor.rev > 0) {
+      qsParts.push(`sinceRev=${encodeURIComponent(cursor.rev)}`);
+      qsParts.push(`sessionId=${encodeURIComponent(cursor.sessionId)}`);
+    }
+    const manifestQuery = qsParts.length ? `?${qsParts.join('&')}` : '';
 
     const candidates = Array.from(new Set([peer.verifiedHost, peer.host, ...(peer.hosts || [])].filter(Boolean)));
     let activeHost = candidates[0];
@@ -746,7 +843,7 @@ class PoolSyncManager extends EventEmitter {
     });
     this._emitState();
 
-    const isUserIgnored = loadIgnoreMatcher(cfg.poolFolder);
+    const isUserIgnored = loadIgnoreMatcher(pcfg.folder);
     let pulledOrDeleted = false;
     let allRemoteApplied = true;
     const remoteFiles = Array.isArray(manifestData.files) ? manifestData.files : [];
@@ -767,7 +864,7 @@ class PoolSyncManager extends EventEmitter {
       if (remote.deleted) {
         if (local && !local.deleted && (remote.deletedAt || remote.updatedAt || 0) > (local.updatedAt || 0)) {
           if (remote.permanentDelete) {
-            const resolved = resolveSafePoolPath(cfg.poolFolder, cleanRel);
+            const resolved = resolveSafePoolPath(pcfg.folder, cleanRel);
             this.suppressWatchUntil = Date.now() + 1500;
             if (resolved && fs.existsSync(resolved.full)) {
               try { fs.unlinkSync(resolved.full); } catch {}
@@ -958,10 +1055,10 @@ class PoolSyncManager extends EventEmitter {
         host: activeHost,
         port: peer.port,
         method: 'POST',
-        reqPath: '/api/pool/notify',
+        reqPath: `/api/pool/notify${this._poolQueryParam('?')}`,
         headers: authHeaders,
         expectedFingerprint: trusted.fingerprint || null,
-        body: { fromDeviceId: cfg.deviceId },
+        body: { fromDeviceId: cfg.deviceId, poolId: this.poolId },
         timeoutMs: 3000,
       }).catch(() => {});
     }
@@ -1031,8 +1128,8 @@ class PoolSyncManager extends EventEmitter {
     authHeaders,
     expectedFingerprint,
   }) {
-    const cfg = this.configStore.getAll();
-    const resolved = resolveSafePoolPath(cfg.poolFolder, destRelPath);
+    const pcfg = this._getPoolConfig();
+    const resolved = resolveSafePoolPath(pcfg.folder, destRelPath);
     if (!resolved) return null;
 
     // 1. Fetch remote FastCDC chunk map
@@ -1042,7 +1139,7 @@ class PoolSyncManager extends EventEmitter {
         host,
         port,
         method: 'GET',
-        reqPath: `/api/pool/chunks?path=${encodeURIComponent(remoteRelPath)}`,
+        reqPath: `/api/pool/chunks?path=${encodeURIComponent(remoteRelPath)}${this._poolQueryParam('&')}`,
         headers: authHeaders,
         expectedFingerprint,
         timeoutMs: 15000,
@@ -1073,7 +1170,7 @@ class PoolSyncManager extends EventEmitter {
     const localChunkIndex = new Map(); // sha256 -> { offset, length }
     let basisPath = null;
     if (localBasisEntry) {
-      const basisResolved = resolveSafePoolPath(cfg.poolFolder, localBasisEntry.relPath || destRelPath);
+      const basisResolved = resolveSafePoolPath(pcfg.folder, localBasisEntry.relPath || destRelPath);
       if (basisResolved && fs.existsSync(basisResolved.full)) {
         basisPath = basisResolved.full;
         let basisChunks = Array.isArray(localBasisEntry.chunks) ? localBasisEntry.chunks : null;
@@ -1261,7 +1358,7 @@ class PoolSyncManager extends EventEmitter {
         {
           hostname: host,
           port,
-          path: `/api/pool/file?path=${encodeURIComponent(remoteRelPath)}`,
+          path: `/api/pool/file?path=${encodeURIComponent(remoteRelPath)}${this._poolQueryParam('&')}`,
           method: 'GET',
           headers: {
             ...authHeaders,
@@ -1321,8 +1418,8 @@ class PoolSyncManager extends EventEmitter {
     authHeaders,
     expectedFingerprint,
   }) {
-    const cfg = this.configStore.getAll();
-    const resolved = resolveSafePoolPath(cfg.poolFolder, destRelPath);
+    const pcfg = this._getPoolConfig();
+    const resolved = resolveSafePoolPath(pcfg.folder, destRelPath);
     if (!resolved) return Promise.resolve(null);
 
     fs.mkdirSync(path.dirname(resolved.full), { recursive: true });
@@ -1344,7 +1441,7 @@ class PoolSyncManager extends EventEmitter {
         {
           hostname: host,
           port,
-          path: `/api/pool/file?path=${encodeURIComponent(remoteRelPath)}`,
+          path: `/api/pool/file?path=${encodeURIComponent(remoteRelPath)}${this._poolQueryParam('&')}`,
           method: 'GET',
           headers: authHeaders,
           rejectUnauthorized: false,

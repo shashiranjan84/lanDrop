@@ -193,13 +193,15 @@ async function runPoolTests() {
     );
 
     // 7. Resumable transfer from partial staging file + sidecar bitmap
+    // Let any async /api/pool/notify from test #6 settle, then pre-stage B's partial file BEFORE A exposes resume.bin
+    await new Promise((r) => setTimeout(r, 250));
     const resumePathA = path.join(A.poolDir, 'resume.bin');
     const resumePathB = path.join(B.poolDir, 'resume.bin');
+    const resumeTmp = path.join(tmpRoot, 'resume-staging.bin');
     const resumeBuf = deterministicBytes(5 * 1024 * 1024, 'resume-file');
-    fs.writeFileSync(resumePathA, resumeBuf);
-    await A.pool.scanLocal();
+    fs.writeFileSync(resumeTmp, resumeBuf);
 
-    const resumeMeta = await hashAndChunkFile(resumePathA, { forceChunks: true });
+    const resumeMeta = await hashAndChunkFile(resumeTmp, { forceChunks: true });
     assert.ok(resumeMeta.chunks.length >= 3, '5 MB file should produce at least 3 FastCDC chunks');
     // Simulate B having already downloaded chunks 0 & 1 before Wi-Fi dropped
     const tag = resumeMeta.sha256.slice(0, 16);
@@ -213,6 +215,8 @@ async function runPoolTests() {
     fs.closeSync(partFd);
     fs.writeFileSync(sidecarPath, JSON.stringify({ targetSha: resumeMeta.sha256, totalSize: resumeBuf.length, done: [0, 1] }));
 
+    fs.renameSync(resumeTmp, resumePathA);
+    await A.pool.scanLocal();
     await B.pool.syncNow();
     assert.ok(fs.readFileSync(resumePathB).equals(resumeBuf), 'Resumed 5 MB file on B must match bit-for-bit');
     assert.ok(!fs.existsSync(sidecarPath), 'Resume sidecar must be cleaned up after completion');

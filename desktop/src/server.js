@@ -242,6 +242,7 @@ class LanDropServer extends EventEmitter {
           name: cfg.deviceName,
           platform: process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux',
           fingerprint: this.certInfo.fingerprint,
+          tags: cfg.deviceTags || [],
           autoAccept: cfg.autoAccept,
           bindAddress: bindAddr,
           bindLocked: bindAddr !== '0.0.0.0',
@@ -270,12 +271,16 @@ class LanDropServer extends EventEmitter {
         return await this._handleUpload(req, res, uploadMatch[1], uploadMatch[2]);
       }
 
+      if (req.method === 'GET' && pathname === '/api/pool/list') {
+        return await this._handlePoolList(req, res);
+      }
+
       if (req.method === 'GET' && pathname === '/api/pool/manifest') {
         return await this._handlePoolManifest(req, res, url);
       }
 
       if (req.method === 'GET' && pathname === '/api/pool/chunks') {
-        return await this._handlePoolChunks(req, res, url.searchParams.get('path') || '');
+        return await this._handlePoolChunks(req, res, url.searchParams.get('path') || '', url);
       }
 
       if (req.method === 'GET' && pathname === '/api/pool/file') {
@@ -283,11 +288,11 @@ class LanDropServer extends EventEmitter {
       }
 
       if (req.method === 'POST' && pathname === '/api/pool/upload') {
-        return await this._handlePoolUpload(req, res, url.searchParams.get('path') || '');
+        return await this._handlePoolUpload(req, res, url.searchParams.get('path') || '', url);
       }
 
       if (req.method === 'POST' && pathname === '/api/pool/notify') {
-        return this._handlePoolNotify(req, res);
+        return this._handlePoolNotify(req, res, url);
       }
 
       if (req.method === 'POST' && pathname === '/api/secret/send') {
@@ -349,33 +354,61 @@ class LanDropServer extends EventEmitter {
     });
   }
 
+  _resolvePoolManager(poolId = 'default') {
+    if (!this.poolManager) return null;
+    if (typeof this.poolManager.getPoolManager === 'function') {
+      return this.poolManager.getPoolManager(poolId || 'default');
+    }
+    return (!poolId || poolId === 'default') ? this.poolManager : null;
+  }
+
+  async _handlePoolList(req, res) {
+    const sender = this._authenticate(req);
+    if (!sender) return sendJson(res, 401, { error: 'Unauthorized' });
+    const cfg = this.configStore.getAll();
+    if (!this.poolManager) {
+      return sendJson(res, 200, { deviceId: cfg.deviceId, deviceName: cfg.deviceName, pools: [] });
+    }
+    if (typeof this.poolManager.listAccessiblePoolsForPeer === 'function') {
+      const payload = await this.poolManager.listAccessiblePoolsForPeer(sender.deviceId);
+      return sendJson(res, 200, payload);
+    }
+    if (this.poolManager.isPeerAllowedInbound(sender.deviceId)) {
+      await this.poolManager.scanLocal();
+      const ui = this.poolManager.getUiState();
+      return sendJson(res, 200, {
+        deviceId: cfg.deviceId,
+        deviceName: cfg.deviceName,
+        pools: [{ id: 'default', name: ui.name || 'Default Pool', enabled: ui.enabled, syncMode: ui.syncMode || 'all', tags: ui.tags || [], fileCount: ui.files.length, totalBytes: ui.totalBytes }],
+      });
+    }
+    return sendJson(res, 200, { deviceId: cfg.deviceId, deviceName: cfg.deviceName, pools: [] });
+  }
+
   async _handlePoolManifest(req, res, urlObj = null) {
     const sender = this._authenticate(req);
     if (!sender) return sendJson(res, 401, { error: 'Unauthorized' });
-    if (!this.poolManager) {
-      return sendJson(res, 200, { enabled: false, files: [] });
-    }
+    const poolId = urlObj ? String(urlObj.searchParams.get('poolId') || 'default') : 'default';
+    const mgr = this._resolvePoolManager(poolId);
     const cfg = this.configStore.getAll();
-    const excluded = Array.isArray(cfg.poolExcludedPeers) ? cfg.poolExcludedPeers : [];
-    if (!cfg.poolSyncEnabled || excluded.includes(sender.deviceId)) {
-      return sendJson(res, 200, { enabled: false, deviceId: cfg.deviceId, deviceName: cfg.deviceName, files: [] });
+    if (!mgr || !mgr.isPeerAllowedInbound(sender.deviceId)) {
+      return sendJson(res, 200, { enabled: false, poolId, deviceId: cfg.deviceId, deviceName: cfg.deviceName, files: [] });
     }
-    await this.poolManager.scanLocal();
+    await mgr.scanLocal();
     const sinceRev = urlObj ? Number(urlObj.searchParams.get('sinceRev') || 0) : 0;
     const sessionId = urlObj ? String(urlObj.searchParams.get('sessionId') || '') : '';
-    return sendJson(res, 200, this.poolManager.getManifestPayload({ sinceRev, sessionId }));
+    return sendJson(res, 200, mgr.getManifestPayload({ sinceRev, sessionId }));
   }
 
-  async _handlePoolChunks(req, res, relPath) {
+  async _handlePoolChunks(req, res, relPath, urlObj = null) {
     const sender = this._authenticate(req);
     if (!sender) return sendJson(res, 401, { error: 'Unauthorized' });
-    if (!this.poolManager) return sendJson(res, 404, { error: 'Pool disabled' });
-    const cfg = this.configStore.getAll();
-    const excluded = Array.isArray(cfg.poolExcludedPeers) ? cfg.poolExcludedPeers : [];
-    if (!cfg.poolSyncEnabled || excluded.includes(sender.deviceId)) {
+    const poolId = urlObj ? String(urlObj.searchParams.get('poolId') || 'default') : 'default';
+    const mgr = this._resolvePoolManager(poolId);
+    if (!mgr || !mgr.isPeerAllowedInbound(sender.deviceId)) {
       return sendJson(res, 403, { error: 'Pool sync disabled for this peer' });
     }
-    const payload = await this.poolManager.getFileChunksPayload(relPath);
+    const payload = await mgr.getFileChunksPayload(relPath);
     if (!payload) return sendJson(res, 404, { error: 'Pool file not found' });
     return sendJson(res, 200, payload);
   }
@@ -383,13 +416,12 @@ class LanDropServer extends EventEmitter {
   _handlePoolFile(req, res, relPath, urlObj = null) {
     const sender = this._authenticate(req, urlObj);
     if (!sender) return sendJson(res, 401, { error: 'Unauthorized' });
-    if (!this.poolManager) return sendJson(res, 404, { error: 'Pool disabled' });
-    const cfg = this.configStore.getAll();
-    const excluded = Array.isArray(cfg.poolExcludedPeers) ? cfg.poolExcludedPeers : [];
-    if (!cfg.poolSyncEnabled || excluded.includes(sender.deviceId)) {
+    const poolId = urlObj ? String(urlObj.searchParams.get('poolId') || 'default') : 'default';
+    const mgr = this._resolvePoolManager(poolId);
+    if (!mgr || !mgr.isPeerAllowedInbound(sender.deviceId)) {
       return sendJson(res, 403, { error: 'Pool sync disabled for this peer' });
     }
-    const info = this.poolManager.getFileStreamInfo(relPath);
+    const info = mgr.getFileStreamInfo(relPath);
     if (!info) return sendJson(res, 404, { error: 'Pool file not found' });
 
     const rangeHeader = String(req.headers.range || '').trim();
@@ -439,18 +471,22 @@ class LanDropServer extends EventEmitter {
     rs.pipe(res);
   }
 
-  async _handlePoolUpload(req, res, rawRelPath) {
+  async _handlePoolUpload(req, res, rawRelPath, urlObj = null) {
     const sender = this._authenticate(req);
     if (!sender) return sendJson(res, 401, { error: 'Unauthorized' });
-    if (!this.poolManager) return sendJson(res, 404, { error: 'Pool disabled' });
-    const cfg = this.configStore.getAll();
-    if (!cfg.poolSyncEnabled || !cfg.poolFolder) {
+    const poolId = urlObj ? String(urlObj.searchParams.get('poolId') || 'default') : 'default';
+    const mgr = this._resolvePoolManager(poolId);
+    if (!mgr || !mgr.isPeerAllowedInbound(sender.deviceId)) {
+      return sendJson(res, 403, { error: 'Pool Sync is disabled on this host' });
+    }
+    const pcfg = mgr._getPoolConfig();
+    if (!pcfg.enabled || !pcfg.folder) {
       return sendJson(res, 403, { error: 'Pool Sync is disabled on this host' });
     }
     const safeName = sanitizeFilename(rawRelPath || 'upload.bin');
-    fs.mkdirSync(cfg.poolFolder, { recursive: true });
-    const tmpPath = path.join(cfg.poolFolder, `.landrop-tmp-web-${Date.now()}`);
-    const destPath = getUniqueDestPath(cfg.poolFolder, safeName);
+    fs.mkdirSync(pcfg.folder, { recursive: true });
+    const tmpPath = path.join(pcfg.folder, `.landrop-tmp-web-${Date.now()}`);
+    const destPath = getUniqueDestPath(pcfg.folder, safeName);
     const ws = fs.createWriteStream(tmpPath);
 
     return new Promise((resolve) => {
@@ -467,9 +503,9 @@ class LanDropServer extends EventEmitter {
       ws.on('finish', async () => {
         try {
           fs.renameSync(tmpPath, destPath);
-          await this.poolManager.scanLocal();
-          this.poolManager.syncNow({ notifyPeers: true }).catch(() => {});
-          sendJson(res, 200, { ok: true, savedName: path.basename(destPath) });
+          await mgr.scanLocal();
+          mgr.syncNow({ notifyPeers: true }).catch(() => {});
+          sendJson(res, 200, { ok: true, savedName: path.basename(destPath), poolId });
         } catch (err) {
           cleanup();
           sendJson(res, 500, { error: err.message });
@@ -479,11 +515,13 @@ class LanDropServer extends EventEmitter {
     });
   }
 
-  _handlePoolNotify(req, res) {
+  _handlePoolNotify(req, res, urlObj = null) {
     const sender = this._authenticate(req);
     if (!sender) return sendJson(res, 401, { error: 'Unauthorized' });
-    if (this.poolManager && this.configStore.getAll().poolSyncEnabled) {
-      setTimeout(() => this.poolManager.syncNow().catch(() => {}), 150);
+    const poolId = urlObj ? String(urlObj.searchParams.get('poolId') || 'default') : 'default';
+    const mgr = this._resolvePoolManager(poolId);
+    if (mgr && mgr._getPoolConfig().enabled) {
+      setTimeout(() => mgr.syncNow().catch(() => {}), 150);
     }
     return sendJson(res, 200, { ok: true });
   }

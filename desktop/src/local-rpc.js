@@ -114,8 +114,23 @@ class LocalRpcServer {
             platform: p.platform,
             host: p.host,
             source: p.source,
+            tags: Array.isArray(p.tags) ? p.tags : [],
           }));
-        return sendJson(res, 200, { peers });
+        const tagMap = new Map();
+        for (const p of peers) {
+          for (const t of p.tags) {
+            if (!tagMap.has(t)) tagMap.set(t, []);
+            tagMap.get(t).push(p);
+          }
+        }
+        const groups = Array.from(tagMap.entries())
+          .sort((a, b) => a[0].localeCompare(b[0]))
+          .map(([tag, list]) => ({
+            tag,
+            deviceIds: list.map((p) => p.deviceId),
+            names: list.map((p) => p.name),
+          }));
+        return sendJson(res, 200, { peers, groups });
       }
 
       if (req.method === 'POST' && url.pathname === '/local/send') {

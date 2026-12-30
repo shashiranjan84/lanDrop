@@ -95,12 +95,12 @@ def load_peers():
     headers = {"X-Local-Token": rpc["token"], "Content-Type": "application/json"}
     req = urllib.request.Request(f"{base}/local/peers", headers=headers)
     with urllib.request.urlopen(req, timeout=4) as r:
-        peers = json.loads(r.read().decode("utf-8")).get("peers", [])
-    return base, headers, peers
+        data = json.loads(r.read().decode("utf-8"))
+    return base, headers, data.get("peers", []), data.get("groups", [])
 
-base = headers = peers = None
+base = headers = peers = groups = None
 try:
-    base, headers, peers = load_peers()
+    base, headers, peers, groups = load_peers()
 except Exception:
     if os.path.isdir(app_path):
         subprocess.run(["/usr/bin/open", "-g", "-a", app_path])
@@ -109,7 +109,7 @@ except Exception:
     for _ in range(12):
         time.sleep(0.5)
         try:
-            base, headers, peers = load_peers()
+            base, headers, peers, groups = load_peers()
             break
         except Exception:
             pass
@@ -123,14 +123,23 @@ if not peers:
     sys.exit(0)
 
 labels = []
-label_to_id = {}
+label_to_ids = {}
+for g in (groups or []):
+    g_ids = g.get("deviceIds", [])
+    if not g_ids:
+        continue
+    lbl = f"[Group] #{g['tag']} ({len(g_ids)} device" + ("s)" if len(g_ids) != 1 else ")")
+    labels.append(lbl)
+    label_to_ids[lbl] = list(g_ids)
+
 for p in peers:
     net = "Tailscale" if p.get("source") == "tailscale" else "LAN"
-    lbl = f"{p['name']} ({p.get('platform', 'Device')} - {net})"
-    if lbl in label_to_id:
+    tag_suffix = (" #" + " #".join(p.get("tags", []))) if p.get("tags") else ""
+    lbl = f"{p['name']} ({p.get('platform', 'Device')} - {net}){tag_suffix}"
+    if lbl in label_to_ids:
         lbl = f"{lbl} [{p.get('host', '')}]"
     labels.append(lbl)
-    label_to_id[lbl] = p["deviceId"]
+    label_to_ids[lbl] = [p["deviceId"]]
 
 escaped_items = ", ".join(json.dumps(s, ensure_ascii=False) for s in labels)
 count_txt = f"{len(file_paths)} item" + ("s" if len(file_paths) != 1 else "")
@@ -151,7 +160,11 @@ if proc.returncode != 0 or not chosen_raw:
     sys.exit(0)
 
 chosen_labels = [line.strip() for line in chosen_raw.splitlines() if line.strip()]
-device_ids = [label_to_id[l] for l in chosen_labels if l in label_to_id]
+device_ids = []
+for l in chosen_labels:
+    for did in label_to_ids.get(l, []):
+        if did not in device_ids:
+            device_ids.append(did)
 if not device_ids:
     sys.exit(0)
 
@@ -383,7 +396,7 @@ function Get-LanDropPeers {
   $headers = @{ 'X-Local-Token' = $rpc.token }
   $base = "http://127.0.0.1:$($rpc.port)"
   $resp = Invoke-RestMethod -Uri "$base/local/peers" -Headers $headers -TimeoutSec 4
-  return @{ Base = $base; Headers = $headers; Peers = @($resp.peers) }
+  return @{ Base = $base; Headers = $headers; Peers = @($resp.peers); Groups = @($resp.groups) }
 }
 
 $conn = $null
@@ -440,11 +453,24 @@ $clb = New-Object System.Windows.Forms.CheckedListBox
 $clb.Location = New-Object System.Drawing.Point(14, 38)
 $clb.Size = New-Object System.Drawing.Size(336, 168)
 $clb.CheckOnClick = $true
+$itemTargetMap = @()
+$groups = @($conn.Groups)
+foreach ($g in $groups) {
+  $gIds = @($g.deviceIds)
+  if ($gIds.Count -gt 0) {
+    $suffix = if ($gIds.Count -eq 1) { 'device' } else { 'devices' }
+    $clb.Items.Add("[Group] #$($g.tag) ($($gIds.Count) $suffix)") | Out-Null
+    $itemTargetMap += ,@($gIds)
+  }
+}
 foreach ($p in $peers) {
   $net = if ($p.source -eq 'tailscale') { 'Tailscale' } else { 'LAN' }
-  $clb.Items.Add("$($p.name) ($($p.platform) - $net)") | Out-Null
+  $tList = @($p.tags)
+  $tTxt = if ($tList.Count -gt 0) { ' #' + ($tList -join ' #') } else { '' }
+  $clb.Items.Add("$($p.name) ($($p.platform) - $net)$tTxt") | Out-Null
+  $itemTargetMap += ,@([string]$p.deviceId)
 }
-if ($peers.Count -eq 1) { $clb.SetItemChecked(0, $true) }
+if ($clb.Items.Count -eq 1) { $clb.SetItemChecked(0, $true) }
 $form.Controls.Add($clb)
 
 if ($peers.Count -gt 1) {
@@ -483,8 +509,12 @@ $form.Controls.Add($btnCancel)
 if ($form.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { exit 0 }
 
 $selectedIds = @()
-for ($i = 0; $i -lt $peers.Count; $i++) {
-  if ($clb.GetItemChecked($i)) { $selectedIds += [string]$peers[$i].deviceId }
+for ($i = 0; $i -lt $itemTargetMap.Count; $i++) {
+  if ($clb.GetItemChecked($i)) {
+    foreach ($did in $itemTargetMap[$i]) {
+      if ($selectedIds -notcontains [string]$did) { $selectedIds += [string]$did }
+    }
+  }
 }
 if ($selectedIds.Count -eq 0) { exit 0 }
 

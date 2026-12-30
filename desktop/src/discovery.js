@@ -6,7 +6,7 @@ const EventEmitter = require('events');
 const fs = require('fs');
 const https = require('https');
 const os = require('os');
-const { DISCOVERY_PORT } = require('./config');
+const { DISCOVERY_PORT, normalizeTags } = require('./config');
 
 function findTailscaleBin() {
   const candidates =
@@ -253,6 +253,7 @@ class DiscoveryManager extends EventEmitter {
           deviceId: data.deviceId,
           name: data.name || rinfo.address,
           platform: data.platform || 'unknown',
+          selfTags: Array.isArray(data.tags) ? normalizeTags(data.tags) : undefined,
           host: candidateHosts[0],
           hosts: candidateHosts,
           bindLocked,
@@ -299,6 +300,7 @@ class DiscoveryManager extends EventEmitter {
         platform: process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux',
         port: cfg.port,
         fingerprint: this.fingerprint,
+        tags: cfg.deviceTags || [],
         addresses: advertisedAddrs,
         bindLocked: bindAddr !== '0.0.0.0',
       })
@@ -366,6 +368,7 @@ class DiscoveryManager extends EventEmitter {
             deviceId: info.deviceId,
             name: info.name || entry.label || entry.host,
             platform: info.platform || 'unknown',
+            selfTags: Array.isArray(info.tags) ? normalizeTags(info.tags) : undefined,
             host: entry.host,
             hosts: [entry.host],
             bindLocked,
@@ -419,6 +422,7 @@ class DiscoveryManager extends EventEmitter {
               deviceId: info.deviceId,
               name: info.name || entry.name || entry.host,
               platform: info.platform || 'unknown',
+              selfTags: Array.isArray(info.tags) ? normalizeTags(info.tags) : undefined,
               host: entry.host,
               hosts: [entry.host],
               bindLocked: Boolean(info.bindLocked),
@@ -445,6 +449,7 @@ class DiscoveryManager extends EventEmitter {
       deviceId: info.deviceId,
       name: info.name || host,
       platform: info.platform || 'unknown',
+      selfTags: Array.isArray(info.tags) ? normalizeTags(info.tags) : undefined,
       host,
       port: Number(port) || 53317,
       fingerprint: info.fingerprint || '',
@@ -507,8 +512,19 @@ class DiscoveryManager extends EventEmitter {
       }
     }
 
+    const selfTags = Array.isArray(peer.selfTags)
+      ? normalizeTags(peer.selfTags)
+      : (existing && Array.isArray(existing.selfTags) ? existing.selfTags : []);
+    const localTags = typeof this.configStore.getPeerLocalTags === 'function'
+      ? this.configStore.getPeerLocalTags(peer.deviceId)
+      : [];
+    const tags = Array.from(new Set([...selfTags, ...localTags]));
+
     const enriched = {
       ...peer,
+      selfTags,
+      localTags,
+      tags,
       host: primaryHost,
       hosts: mergedHosts,
       verifiedHost,
@@ -545,6 +561,12 @@ class DiscoveryManager extends EventEmitter {
       peer.fingerprintMismatch = Boolean(
         trusted && trusted.fingerprint && peer.fingerprint && trusted.fingerprint !== peer.fingerprint
       );
+      const localTags = typeof this.configStore.getPeerLocalTags === 'function'
+        ? this.configStore.getPeerLocalTags(id)
+        : [];
+      const selfTags = Array.isArray(peer.selfTags) ? peer.selfTags : [];
+      peer.localTags = localTags;
+      peer.tags = Array.from(new Set([...selfTags, ...localTags]));
     }
     this.emit('peers-updated', this.listPeers());
   }

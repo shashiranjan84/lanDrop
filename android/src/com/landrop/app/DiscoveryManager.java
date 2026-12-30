@@ -30,6 +30,9 @@ public class DiscoveryManager {
         public int port;
         public String fingerprint;
         public String source; // lan | tailscale | manual
+        public final List<String> selfTags = new ArrayList<>();
+        public final List<String> localTags = new ArrayList<>();
+        public final List<String> tags = new ArrayList<>();
         public boolean trusted;
         public long lastSeen;
     }
@@ -164,6 +167,13 @@ public class DiscoveryManager {
                         }
                     }
                     p.fingerprint = o.optString("fingerprint", "");
+                    org.json.JSONArray tagArr = o.optJSONArray("tags");
+                    if (tagArr != null) {
+                        for (int i = 0; i < tagArr.length(); i++) {
+                            String t = ConfigStore.normalizeTag(tagArr.optString(i, ""));
+                            if (!t.isEmpty() && !p.selfTags.contains(t)) p.selfTags.add(t);
+                        }
+                    }
                     p.source = isTailscaleIp(p.host) ? "tailscale" : "lan";
                     p.lastSeen = System.currentTimeMillis();
                     upsertPeer(p);
@@ -189,6 +199,9 @@ public class DiscoveryManager {
             o.put("platform", "Android");
             o.put("port", config.getPort());
             o.put("fingerprint", fingerprint);
+            org.json.JSONArray tagArr = new org.json.JSONArray();
+            for (String t : config.getDeviceTags()) tagArr.put(t);
+            o.put("tags", tagArr);
             org.json.JSONArray addrs = new org.json.JSONArray();
             if (bindAddr != null && !"0.0.0.0".equals(bindAddr)) {
                 addrs.put(bindAddr);
@@ -241,6 +254,13 @@ public class DiscoveryManager {
         p.hosts.add(host);
         p.port = port;
         p.fingerprint = info.optString("fingerprint", "");
+        org.json.JSONArray tagArr = info.optJSONArray("tags");
+        if (tagArr != null) {
+            for (int i = 0; i < tagArr.length(); i++) {
+                String t = ConfigStore.normalizeTag(tagArr.optString(i, ""));
+                if (!t.isEmpty() && !p.selfTags.contains(t)) p.selfTags.add(t);
+            }
+        }
         p.source = (isTailscaleIp(host) || host.toLowerCase().endsWith(".ts.net")) ? "tailscale" : "manual";
         p.lastSeen = System.currentTimeMillis();
         if (save) config.addSavedPeer(host, port, p.name);
@@ -252,8 +272,20 @@ public class DiscoveryManager {
         for (Peer p : peers.values()) {
             ConfigStore.TrustedDevice td = config.getTrustedDevice(p.deviceId);
             p.trusted = td != null && td.outgoingToken != null && !td.outgoingToken.isEmpty();
+            mergeTags(p, null);
         }
         notifyListener();
+    }
+
+    private void mergeTags(Peer p, Peer existing) {
+        if (p.selfTags.isEmpty() && existing != null && !existing.selfTags.isEmpty()) {
+            p.selfTags.addAll(existing.selfTags);
+        }
+        p.localTags.clear();
+        p.localTags.addAll(config.getPeerLocalTags(p.deviceId));
+        p.tags.clear();
+        for (String t : p.selfTags) if (!p.tags.contains(t)) p.tags.add(t);
+        for (String t : p.localTags) if (!p.tags.contains(t)) p.tags.add(t);
     }
 
     public void setPreferredHost(String deviceId, String workingHost) {
@@ -311,6 +343,7 @@ public class DiscoveryManager {
             }
         }
 
+        mergeTags(p, existing);
         peers.put(p.deviceId, p);
         notifyListener();
     }

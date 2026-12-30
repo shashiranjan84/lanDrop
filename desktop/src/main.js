@@ -8,7 +8,7 @@ const { ConfigStore } = require('./config');
 const { DiscoveryManager, getLocalNetworkAddresses } = require('./discovery');
 const { LanDropServer } = require('./server');
 const { LanDropClient } = require('./client');
-const { PoolSyncManager } = require('./pool');
+const { MultiPoolManager } = require('./multi-pool');
 const { SecretVault, generateStrongPassword } = require('./secrets');
 const { verifySystemUser } = require('./os-auth');
 const { LocalRpcServer } = require('./local-rpc');
@@ -111,7 +111,7 @@ async function startServices() {
     fingerprint: certInfo.fingerprint,
   });
 
-  poolManager = new PoolSyncManager({ configStore, discovery });
+  poolManager = new MultiPoolManager({ configStore, discovery });
   secretVault = new SecretVault();
   server.poolManager = poolManager;
   server.secretVault = secretVault;
@@ -231,7 +231,12 @@ function registerIpc() {
       }
     }
     if (patch.poolSyncEnabled !== undefined || patch.poolFolder !== undefined || patch.poolExcludedPeers !== undefined) {
-      poolManager.onConfigChanged();
+      poolManager.onConfigChanged('default');
+    }
+    if (patch.deviceTags !== undefined) {
+      discovery.broadcastPresence();
+      discovery.pollSavedPeers().catch(() => {});
+      poolManager.discoverPeerPools().catch(() => {});
     }
     return {
       ...updated,
@@ -358,53 +363,126 @@ function registerIpc() {
     return server.respondToTransfer(transferId, accept);
   });
 
-  ipcMain.handle('choose-pool-folder', async () => {
+  ipcMain.handle('set-device-tags', async (_event, tags) => {
+    const updated = configStore.setDeviceTags(tags);
+    discovery.broadcastPresence();
+    discovery.pollSavedPeers().catch(() => {});
+    poolManager.discoverPeerPools().catch(() => {});
+    return { deviceTags: updated, config: configStore.getAll() };
+  });
+
+  ipcMain.handle('set-peer-local-tags', (_event, { deviceId, tags }) => {
+    configStore.setPeerLocalTags(deviceId, tags);
+    discovery.refreshTrustFlags();
+    poolManager.onConfigChanged();
+    return { peers: discovery.listPeers(), pool: poolManager.getUiState() };
+  });
+
+  ipcMain.handle('pick-folder', async (_event, defaultPath) => {
     const res = await dialog.showOpenDialog(mainWindow, {
-      title: 'Select Pool Folder for Multi-Device Sync',
-      defaultPath: configStore.getAll().poolFolder,
+      title: 'Choose Folder for Sync Pool',
+      defaultPath: defaultPath || configStore.getAll().poolFolder,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    return res.canceled || !res.filePaths.length ? null : res.filePaths[0];
+  });
+
+  ipcMain.handle('choose-pool-folder', async (_event, poolId = 'default') => {
+    const pcfg = configStore.getPool(poolId) || configStore.getPool('default');
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: `Select Folder for "${pcfg ? pcfg.name : 'Pool'}"`,
+      defaultPath: pcfg ? pcfg.folder : configStore.getAll().poolFolder,
       properties: ['openDirectory', 'createDirectory'],
     });
     if (res.canceled || !res.filePaths.length) return null;
     const folder = res.filePaths[0];
-    configStore.update({ poolFolder: folder });
-    poolManager.onConfigChanged();
-    return poolManager.getUiState();
+    return poolManager.updatePool(poolId || 'default', { folder });
   });
 
-  ipcMain.handle('open-pool-folder', async () => {
-    const folder = configStore.getAll().poolFolder;
-    fs.mkdirSync(folder, { recursive: true });
-    await shell.openPath(folder);
+  ipcMain.handle('open-pool-folder', async (_event, poolId = 'default') => {
+    const pcfg = configStore.getPool(poolId) || configStore.getPool('default');
+    if (!pcfg || !pcfg.folder) return false;
+    fs.mkdirSync(pcfg.folder, { recursive: true });
+    await shell.openPath(pcfg.folder);
     return true;
   });
 
-  ipcMain.handle('pool-sync-now', async () => {
-    return await poolManager.syncNow({ notifyPeers: true });
+  ipcMain.handle('pool-create', (_event, payload) => {
+    return poolManager.createPool(payload || {});
   });
 
-  ipcMain.handle('pool-add-files', async (_event, filePaths) => {
-    let paths = filePaths;
+  ipcMain.handle('pool-update', (_event, { poolId, patch }) => {
+    return poolManager.updatePool(poolId || 'default', patch || {});
+  });
+
+  ipcMain.handle('pool-delete', (_event, poolId) => {
+    return poolManager.deletePool(poolId);
+  });
+
+  ipcMain.handle('pool-join', async (_event, discovered) => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: `Choose Local Folder to Join "${discovered.name || discovered.id}"`,
+      defaultPath: configStore.getAll().poolFolder,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths.length) return null;
+    return poolManager.joinDiscoveredPool({
+      id: discovered.id,
+      name: discovered.name,
+      folder: res.filePaths[0],
+      syncMode: discovered.syncMode || (discovered.tags && discovered.tags.length ? 'tags' : 'all'),
+      tags: discovered.tags || [],
+    });
+  });
+
+  ipcMain.handle('pool-discover', async () => {
+    await poolManager.discoverPeerPools();
+    return poolManager.getUiState();
+  });
+
+  ipcMain.handle('pool-sync-now', async (_event, poolId = 'default') => {
+    await poolManager.syncPool(poolId || 'default', { notifyPeers: true });
+    await poolManager.discoverPeerPools().catch(() => {});
+    return poolManager.getUiState();
+  });
+
+  ipcMain.handle('pool-add-files', async (_event, arg) => {
+    const isObj = arg && !Array.isArray(arg) && typeof arg === 'object';
+    const poolId = isObj ? (arg.poolId || 'default') : 'default';
+    let paths = isObj ? arg.filePaths : arg;
     if (!Array.isArray(paths) || !paths.length) {
       const res = await dialog.showOpenDialog(mainWindow, {
-        title: 'Add Files to Pool Folder',
+        title: 'Add Files to Sync Pool',
         properties: ['openFile', 'multiSelections'],
       });
       if (res.canceled || !res.filePaths.length) return poolManager.getUiState();
       paths = res.filePaths;
     }
-    return await poolManager.addLocalFilesToPool(paths);
+    const mgr = poolManager.getPoolManager(poolId);
+    if (mgr) await mgr.addLocalFilesToPool(paths);
+    return poolManager.getUiState();
   });
 
-  ipcMain.handle('pool-delete-file', async (_event, relPath) => {
-    await poolManager.permanentDeleteLocalFile(relPath);
-    if (configStore.getAll().poolSyncEnabled) {
-      await poolManager.syncNow({ notifyPeers: true });
+  ipcMain.handle('pool-delete-file', async (_event, arg) => {
+    const isObj = arg && typeof arg === 'object';
+    const poolId = isObj ? (arg.poolId || 'default') : 'default';
+    const relPath = isObj ? arg.relPath : arg;
+    const mgr = poolManager.getPoolManager(poolId);
+    if (mgr) {
+      await mgr.permanentDeleteLocalFile(relPath);
+      if (mgr._getPoolConfig().enabled) {
+        await mgr.syncNow({ notifyPeers: true });
+      }
     }
     return poolManager.getUiState();
   });
 
-  ipcMain.handle('pool-reveal-file', (_event, relPath) => {
-    const info = poolManager.getFileStreamInfo(relPath);
+  ipcMain.handle('pool-reveal-file', (_event, arg) => {
+    const isObj = arg && typeof arg === 'object';
+    const poolId = isObj ? (arg.poolId || 'default') : 'default';
+    const relPath = isObj ? arg.relPath : arg;
+    const mgr = poolManager.getPoolManager(poolId);
+    const info = mgr ? mgr.getFileStreamInfo(relPath) : null;
     if (info && info.fullPath) shell.showItemInFolder(info.fullPath);
     return true;
   });
