@@ -136,12 +136,15 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
         }
     };
 
+    private boolean isResumed = false;
+
     private final ServiceConnection conn = new ServiceConnection() {
         @Override
         public void onServiceConnected(ComponentName name, IBinder binder) {
             service = ((LanDropService.LocalBinder) binder).getService();
             bound = true;
             service.setUiListener(MainActivity.this);
+            service.setUiForeground(isResumed);
             refreshUiFromService();
         }
 
@@ -180,10 +183,27 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        isResumed = true;
+        if (service != null) service.setUiForeground(true);
+    }
+
+    @Override
+    protected void onPause() {
+        isResumed = false;
+        if (service != null) service.setUiForeground(false);
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
         mainHandler.removeCallbacks(secretCountdownTicker);
         if (bound) {
-            if (service != null) service.setUiListener(null);
+            if (service != null) {
+                service.setUiForeground(false);
+                service.setUiListener(null);
+            }
             unbindService(conn);
             bound = false;
         }
@@ -616,7 +636,7 @@ public class MainActivity extends Activity implements LanDropService.UiListener 
         btnSyncNow.setLayoutParams(slp);
         btnSyncNow.setOnClickListener(v -> {
             if (service != null && service.getPoolSync() != null) {
-                bg.execute(() -> service.getPoolSync().syncNow());
+                bg.execute(() -> service.getPoolSync().syncNow(true));
                 Toast.makeText(this, "Syncing pool…", Toast.LENGTH_SHORT).show();
             }
         });

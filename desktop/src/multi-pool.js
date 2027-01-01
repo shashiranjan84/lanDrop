@@ -59,7 +59,7 @@ class MultiPoolManager extends EventEmitter {
     }
     this.discoverTimer = setInterval(() => {
       this.discoverPeerPools().catch(() => {});
-    }, 12000);
+    }, 60000);
     setTimeout(() => this.discoverPeerPools().catch(() => {}), 1800);
   }
 

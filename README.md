@@ -23,6 +23,11 @@ Cross-platform encrypted **file transfer**, **Multiple Named Sync Pools (FastCDC
 
 ---
 
+## What's New in v3.1.1 — Android Battery & Background Efficiency Fix
+- **Foreground-Only `MulticastLock` & Adaptive Discovery**: Releases `WifiManager.MulticastLock` when backgrounded and eliminates background TLS peer polling and `/api/pool/list` discovery on Android while staying passively reachable on `:53317`.
+- **Battery-Safe Pool Sync & Exponential Backoff**: Zero background polling when Sync Pools are OFF; push-driven + 5-min fallback when ON; per-file exponential backoff (`1m → 5m → 15m → 60m`) on failed downloads + SAF `COLUMN_LAST_MODIFIED` fix to prevent re-hash/re-download loops.
+- **Cached TLS `SSLContext` & Calmer Desktop Polling**: Enables TLS session reuse on Android and reduces Desktop idle polling & `/api/announce` bursts toward sleeping phones.
+
 ## What's New in v3.1.0 — macOS Sequoia Desktop & Android 4-Tab Redesign
 
 - **macOS Sequoia Native Desktop Layout** (`.dmg`, `.exe`, `.AppImage`):
@@ -144,7 +149,7 @@ cd android
 chmod +x build.sh
 ./build.sh
 ```
-The signed APK is output to `android/dist/lanDrop-v3.1.0.apk`.
+The signed APK is output to `android/dist/lanDrop-v3.1.1.apk`.
 
 ---
 

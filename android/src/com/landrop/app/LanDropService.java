@@ -72,6 +72,8 @@ public class LanDropService extends Service {
     private WifiManager.MulticastLock multicastLock;
     private ExecutorService pool;
     private volatile boolean running = false;
+    private volatile boolean uiForeground = false;
+    private volatile long lastPoolNotifyAt = 0;
     private volatile UiListener uiListener;
     private volatile String currentPin;
     private volatile long pinExpiresAt;
@@ -90,7 +92,6 @@ public class LanDropService extends Service {
             if (wm != null) {
                 multicastLock = wm.createMulticastLock("lanDrop-discovery");
                 multicastLock.setReferenceCounted(false);
-                multicastLock.acquire();
             }
         } catch (Exception ignored) {}
 
@@ -102,12 +103,14 @@ public class LanDropService extends Service {
                     UiListener l = uiListener;
                     if (l != null) l.onPeersUpdated(peers);
                 });
+                discovery.setForegroundMode(uiForeground);
                 discovery.start();
 
                 poolSync = new PoolSyncManager(this, config, discovery, (files, bytes, st) -> {
                     UiListener l = uiListener;
                     if (l != null) l.onPoolUpdated(files, bytes, st);
                 });
+                poolSync.setForegroundMode(uiForeground);
                 poolSync.start();
 
                 secretVault = new SecretVault(secrets -> {
@@ -189,6 +192,21 @@ public class LanDropService extends Service {
         }
         if (pool != null) pool.shutdownNow();
         super.onDestroy();
+    }
+
+    public void setUiForeground(boolean foreground) {
+        this.uiForeground = foreground;
+        try {
+            if (multicastLock != null) {
+                if (foreground && !multicastLock.isHeld()) {
+                    multicastLock.acquire();
+                } else if (!foreground && multicastLock.isHeld()) {
+                    multicastLock.release();
+                }
+            }
+        } catch (Exception ignored) {}
+        if (discovery != null) discovery.setForegroundMode(foreground);
+        if (poolSync != null) poolSync.setForegroundMode(foreground);
     }
 
     public void setUiListener(UiListener l) {
@@ -554,8 +572,10 @@ public class LanDropService extends Service {
             return;
         }
         writeJson(out, 200, new JSONObject().put("ok", true));
-        if (poolSync != null) {
-            pool.execute(() -> poolSync.syncNow());
+        long now = System.currentTimeMillis();
+        if (poolSync != null && poolSync.hasAnyEnabledPool() && (now - lastPoolNotifyAt >= 3_000L)) {
+            lastPoolNotifyAt = now;
+            pool.execute(() -> poolSync.syncNow(false));
         }
     }
 
@@ -566,6 +586,7 @@ public class LanDropService extends Service {
         int port = body.optInt("port", ConfigStore.DEFAULT_PORT);
         String name = body.optString("name", host);
         if (host != null && !host.isEmpty() && DiscoveryManager.isTailscaleIp(host)) {
+            config.addSavedPeer(host, port, name);
             ConfigStore.SavedPeer sp = new ConfigStore.SavedPeer();
             sp.host = host;
             sp.port = port;
@@ -579,18 +600,24 @@ public class LanDropService extends Service {
                 if (kp == null) continue;
                 String kh = kp.optString("host", "");
                 if (DiscoveryManager.isTailscaleIp(kh)) {
+                    int kport = kp.optInt("port", ConfigStore.DEFAULT_PORT);
+                    String kname = kp.optString("name", kh);
+                    config.addSavedPeer(kh, kport, kname);
                     ConfigStore.SavedPeer sp = new ConfigStore.SavedPeer();
                     sp.host = kh;
-                    sp.port = kp.optInt("port", ConfigStore.DEFAULT_PORT);
-                    sp.label = kp.optString("name", kh);
+                    sp.port = kport;
+                    sp.label = kname;
                     toProbe.add(sp);
                 }
             }
         }
         writeJson(out, 200, new JSONObject().put("ok", true));
-        if (!toProbe.isEmpty() && discovery != null) {
+        // Only actively TLS-probe announced peers when UI is in foreground AND peer wasn't probed in last 60s.
+        // Prevents background TLS handshake amplification storms when desktops poll every 15s.
+        if (uiForeground && !toProbe.isEmpty() && discovery != null) {
             pool.execute(() -> {
                 for (ConfigStore.SavedPeer sp : toProbe) {
+                    if (discovery.wasHostProbedRecently(sp.host, 60_000L)) continue;
                     try {
                         discovery.probeAndAdd(sp.host, sp.port, true);
                     } catch (Exception ignored) {}

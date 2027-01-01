@@ -55,8 +55,12 @@ public class DiscoveryManager {
     private final String fingerprint;
     private final Listener listener;
     private final Map<String, Peer> peers = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastProbedHostAt = new ConcurrentHashMap<>();
     private DatagramSocket socket;
     private volatile boolean running = false;
+    private volatile boolean foregroundMode = false;
+    private volatile long lastBroadcastAt = 0;
+    private volatile long lastPollAt = 0;
     private ScheduledExecutorService scheduler;
 
     public DiscoveryManager(ConfigStore config, String fingerprint, Listener listener) {
@@ -101,14 +105,58 @@ public class DiscoveryManager {
         return out;
     }
 
+    public void setForegroundMode(boolean fg) {
+        boolean was = this.foregroundMode;
+        this.foregroundMode = fg;
+        if (fg && !was && running && scheduler != null && !scheduler.isShutdown()) {
+            scheduler.execute(() -> {
+                broadcastPresence();
+                pollSavedPeers();
+            });
+        }
+    }
+
+    public boolean isForegroundMode() {
+        return foregroundMode;
+    }
+
+    public boolean wasHostProbedRecently(String host, long windowMs) {
+        if (host == null || host.isEmpty()) return true;
+        Long ts = lastProbedHostAt.get(host);
+        if (ts != null && (System.currentTimeMillis() - ts) < windowMs) return true;
+        for (Peer p : peers.values()) {
+            if ((host.equals(p.host) || host.equals(p.verifiedHost))
+                    && (System.currentTimeMillis() - p.lastSeen) < windowMs) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public void start() {
         if (running) return;
         running = true;
         new Thread(this::listenLoop, "LanDrop-UDP").start();
         scheduler = Executors.newSingleThreadScheduledExecutor();
-        scheduler.scheduleAtFixedRate(this::broadcastPresence, 1, 3, TimeUnit.SECONDS);
-        scheduler.scheduleAtFixedRate(this::pollSavedPeers, 1, 6, TimeUnit.SECONDS);
-        scheduler.scheduleAtFixedRate(this::pruneStale, 5, 5, TimeUnit.SECONDS);
+        scheduler.scheduleAtFixedRate(this::tick, 2, 5, TimeUnit.SECONDS);
+    }
+
+    private void tick() {
+        if (!running) return;
+        long now = System.currentTimeMillis();
+        // Foreground: broadcast every 5s, poll Tailscale peers every 12s.
+        // Background: gentle 30s UDP beacon (so LAN desktops still see phone) and ZERO active TLS polling
+        // (desktops reach phone directly on :53317 and phone responds passively with near-zero battery).
+        long broadcastInterval = foregroundMode ? 5_000L : 30_000L;
+        if (now - lastBroadcastAt >= broadcastInterval) {
+            lastBroadcastAt = now;
+            broadcastPresence();
+        }
+        if (foregroundMode && (now - lastPollAt >= 12_000L)) {
+            lastPollAt = now;
+            pollSavedPeers();
+        }
+        pruneStale();
     }
 
     public void stop() {
@@ -239,6 +287,7 @@ public class DiscoveryManager {
     }
 
     public Peer probeAndAdd(String host, int port, boolean save) throws Exception {
+        lastProbedHostAt.put(host, System.currentTimeMillis());
         JSONObject info = TransferClient.fetchInfo(host, port);
         String devId = info.optString("deviceId", "");
         if (devId.isEmpty() || devId.equals(config.getDeviceId())) {
@@ -352,7 +401,7 @@ public class DiscoveryManager {
         long now = System.currentTimeMillis();
         boolean changed = false;
         for (Map.Entry<String, Peer> e : peers.entrySet()) {
-            long ttl = "lan".equals(e.getValue().source) ? 14000 : 25000;
+            long ttl = "lan".equals(e.getValue().source) ? 45_000L : 90_000L;
             if (now - e.getValue().lastSeen > ttl) {
                 peers.remove(e.getKey());
                 changed = true;

@@ -88,6 +88,11 @@ public class PoolSyncManager {
         long lastNotifiedLocalRev = 0;
     }
 
+    private static class RetryState {
+        int attempts = 0;
+        long nextRetryAt = 0;
+    }
+
     private static class IgnoreRule {
         boolean dirOnly;
         boolean hasSlash;
@@ -111,8 +116,13 @@ public class PoolSyncManager {
     private volatile String activePoolId = "default";
     private final Map<String, PoolEntry> entries = new ConcurrentHashMap<>();
     private final Map<String, PeerCursor> peerCursors = new ConcurrentHashMap<>();
+    private final Map<String, RetryState> failedDownloads = new ConcurrentHashMap<>();
     private final AtomicBoolean syncing = new AtomicBoolean(false);
     private final AtomicBoolean pendingSync = new AtomicBoolean(false);
+    private volatile boolean foregroundMode = false;
+    private volatile long lastSyncTickAt = 0;
+    private volatile long lastDiscoverAt = 0;
+    private volatile long lastScanAt = 0;
     private String sessionId = UUID.randomUUID().toString();
     private long currentRev = 0;
     private ScheduledExecutorService scheduler;
@@ -234,11 +244,53 @@ public class PoolSyncManager {
         return true;
     }
 
+    public void setForegroundMode(boolean fg) {
+        boolean was = this.foregroundMode;
+        this.foregroundMode = fg;
+        if (fg && !was && scheduler != null && !scheduler.isShutdown()) {
+            scheduler.execute(() -> {
+                if (hasAnyEnabledPool()) syncNow(false);
+                discoverPeerPools();
+                emitStatus();
+            });
+        }
+    }
+
+    public boolean hasAnyEnabledPool() {
+        for (ConfigStore.PoolConfig pc : config.getPools()) {
+            if (pc.enabled) return true;
+        }
+        return false;
+    }
+
     public void start() {
         scheduler = Executors.newSingleThreadScheduledExecutor();
-        scheduler.scheduleAtFixedRate(() -> {
-            syncNow();
-        }, 3, 10, TimeUnit.SECONDS);
+        scheduler.scheduleAtFixedRate(this::scheduledTick, 5, 15, TimeUnit.SECONDS);
+    }
+
+    private void scheduledTick() {
+        long now = System.currentTimeMillis();
+        boolean anyEnabled = hasAnyEnabledPool();
+        // Background battery saver:
+        // - If no pool is enabled and app is in background: ZERO network/CPU work!
+        // - If a pool is enabled in background: rely on /api/pool/notify push + 5-min reconciliation.
+        // - In foreground: sync enabled pools every 20s and discover peer pools every 60s.
+        if (!foregroundMode) {
+            if (anyEnabled && (now - lastSyncTickAt >= 300_000L)) {
+                lastSyncTickAt = now;
+                syncNow(false);
+            }
+            return;
+        }
+        if (anyEnabled && (now - lastSyncTickAt >= 20_000L)) {
+            lastSyncTickAt = now;
+            syncNow(false);
+        }
+        if (now - lastDiscoverAt >= 60_000L) {
+            lastDiscoverAt = now;
+            discoverPeerPools();
+            emitStatus();
+        }
     }
 
     public void stop() {
@@ -362,6 +414,15 @@ public class PoolSyncManager {
     }
 
     public synchronized void scanLocal() {
+        scanLocal(false);
+    }
+
+    public synchronized void scanLocal(boolean allowCached) {
+        long nowStart = System.currentTimeMillis();
+        if (allowCached && (nowStart - lastScanAt) < 15_000L) {
+            return;
+        }
+        lastScanAt = nowStart;
         List<IgnoreRule> ignoreRules = loadIgnoreRules();
         Set<String> seen = new HashSet<>();
         boolean changed = false;
@@ -418,8 +479,11 @@ public class PoolSyncManager {
                 }
                 FastCdc.Result res = FastCdc.hashAndChunk(new FileInputStream(f), size, false);
                 if (existing != null && !existing.deleted && res.sha256.equals(existing.sha256)) {
-                    existing.size = size;
-                    existing.mtimeMs = mtime;
+                    if (existing.size != size || Math.abs(existing.mtimeMs - mtime) >= 1000) {
+                        existing.size = size;
+                        existing.mtimeMs = mtime;
+                        changed = true;
+                    }
                     if (res.chunks != null && existing.chunks == null) {
                         existing.chunks = res.chunks;
                         changed = true;
@@ -487,8 +551,11 @@ public class PoolSyncManager {
                     if (is == null) continue;
                     FastCdc.Result res = FastCdc.hashAndChunk(is, size, false);
                     if (existing != null && !existing.deleted && res.sha256.equals(existing.sha256)) {
-                        existing.size = res.size;
-                        existing.mtimeMs = mtime;
+                        if (existing.size != res.size || Math.abs(existing.mtimeMs - mtime) >= 1000) {
+                            existing.size = res.size;
+                            existing.mtimeMs = mtime;
+                            changed = true;
+                        }
                         if (res.chunks != null && existing.chunks == null) {
                             existing.chunks = res.chunks;
                             changed = true;
@@ -527,7 +594,7 @@ public class PoolSyncManager {
         for (ConfigStore.PoolConfig pc : config.getPools()) {
             PoolSyncManager mgr = getPoolManager(pc.id);
             if (mgr == null || !mgr.isPeerAllowedInbound(callerDeviceId)) continue;
-            mgr.scanLocal();
+            mgr.scanLocal(true);
             long bytes = 0;
             int count = 0;
             for (PoolEntry e : mgr.entries.values()) {
@@ -591,7 +658,7 @@ public class PoolSyncManager {
         JSONArray arr = new JSONArray();
         boolean useIncremental = false;
         if (enabled) {
-            scanLocal();
+            scanLocal(true);
             useIncremental = clientSessionId != null && clientSessionId.equals(sessionId)
                     && sinceRev > 0 && sinceRev <= currentRev;
             for (PoolEntry e : entries.values()) {
@@ -686,14 +753,27 @@ public class PoolSyncManager {
     }
 
     public void syncNow() {
+        syncNow(false);
+    }
+
+    public void syncNow(boolean userInitiated) {
         if (isRoot) {
             syncSubPoolsWithConfig();
+            if (userInitiated) {
+                for (PoolSyncManager mgr : subPools.values()) {
+                    mgr.failedDownloads.clear();
+                }
+            }
             for (PoolSyncManager mgr : subPools.values()) {
                 mgr.syncSelf();
             }
-            discoverPeerPools();
+            if (userInitiated || foregroundMode) {
+                lastDiscoverAt = System.currentTimeMillis();
+                discoverPeerPools();
+            }
             emitStatus();
         } else {
+            if (userInitiated) failedDownloads.clear();
             syncSelf();
         }
     }
@@ -896,6 +976,13 @@ public class PoolSyncManager {
                     continue;
                 }
 
+                String retryKey = destRel + "@" + rSha;
+                RetryState rs = failedDownloads.get(retryKey);
+                if (rs != null && System.currentTimeMillis() < rs.nextRetryAt) {
+                    allApplied = false;
+                    continue;
+                }
+
                 lastStatus = "Syncing " + destRel + "...";
                 emitStatus();
 
@@ -907,11 +994,19 @@ public class PoolSyncManager {
                                 sc, td.outgoingToken, config.getDeviceId(), rUpd, rOriginId, rOriginName);
 
                 if (saved != null) {
+                    failedDownloads.remove(retryKey);
                     currentRev += 1;
                     saved.rev = currentRev;
                     entries.put(destRel, saved);
                     changed = true;
                 } else {
+                    RetryState nextRs = rs != null ? rs : new RetryState();
+                    nextRs.attempts += 1;
+                    long backoffMs = nextRs.attempts == 1 ? 60_000L
+                            : nextRs.attempts == 2 ? 300_000L
+                            : nextRs.attempts == 3 ? 900_000L : 3_600_000L;
+                    nextRs.nextRetryAt = System.currentTimeMillis() + backoffMs;
+                    failedDownloads.put(retryKey, nextRs);
                     allApplied = false;
                 }
             }
@@ -1166,7 +1261,7 @@ public class PoolSyncManager {
                         try { DocumentsContract.deleteDocument(ctx.getContentResolver(), target); } catch (Exception ignored) {}
                         return null;
                     }
-                    mtime = System.currentTimeMillis();
+                    mtime = querySafLastModified(target);
                 } else {
                     File dest = new File(getDefaultPoolDir(), destRel);
                     File parent = dest.getParentFile();
@@ -1274,7 +1369,7 @@ public class PoolSyncManager {
                 int n;
                 while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
             }
-            return System.currentTimeMillis();
+            return querySafLastModified(target);
         } else {
             File dest = new File(getDefaultPoolDir(), destRel);
             File parent = dest.getParentFile();
@@ -1436,6 +1531,17 @@ public class PoolSyncManager {
             curDocId = DocumentsContract.getDocumentId(curUri);
         }
         return curUri;
+    }
+
+    private long querySafLastModified(Uri docUri) {
+        try (Cursor c = ctx.getContentResolver().query(
+                docUri, new String[]{DocumentsContract.Document.COLUMN_LAST_MODIFIED}, null, null, null)) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) {
+                long lm = c.getLong(0);
+                if (lm > 0) return lm;
+            }
+        } catch (Exception ignored) {}
+        return System.currentTimeMillis();
     }
 
     private Uri findSafChild(Uri treeUri, String parentDocId, String name) {

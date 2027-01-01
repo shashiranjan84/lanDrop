@@ -77,7 +77,26 @@ public class TlsHelper {
         return new TlsHelper(cert, kp.getPrivate());
     }
 
+    private static volatile SSLContext unpinnedClientContext;
+    private static final java.util.concurrent.ConcurrentHashMap<String, SSLContext> pinnedClientContexts =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     public static SSLContext createPinningClientSslContext(final String expectedFingerprint) throws Exception {
+        if (expectedFingerprint == null || expectedFingerprint.isEmpty()) {
+            if (unpinnedClientContext != null) return unpinnedClientContext;
+            SSLContext sc = buildClientSslContext(null);
+            unpinnedClientContext = sc;
+            return sc;
+        }
+        String key = expectedFingerprint.toUpperCase(Locale.US);
+        SSLContext cached = pinnedClientContexts.get(key);
+        if (cached != null) return cached;
+        SSLContext sc = buildClientSslContext(key);
+        pinnedClientContexts.put(key, sc);
+        return sc;
+    }
+
+    private static SSLContext buildClientSslContext(final String expectedFingerprint) throws Exception {
         TrustManager[] tm = new TrustManager[]{
                 new X509TrustManager() {
                     @Override

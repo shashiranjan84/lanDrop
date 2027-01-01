@@ -180,14 +180,15 @@ class DiscoveryManager extends EventEmitter {
     this.pruneTimer = null;
     this.ifaceTimer = null;
     this.lastAddrSignature = '';
+    this.lastAnnouncedToPeer = new Map(); // deviceId -> { at, sig }
   }
 
   start() {
     this._startUdp();
-    this.broadcastTimer = setInterval(() => this.broadcastPresence(), 3000);
-    this.pollTimer = setInterval(() => this.pollSavedPeers(), 5000);
-    this.pruneTimer = setInterval(() => this._pruneStalePeers(), 4000);
-    this.ifaceTimer = setInterval(() => this._checkLocalInterfaces(), 6000);
+    this.broadcastTimer = setInterval(() => this.broadcastPresence(), 8000);
+    this.pollTimer = setInterval(() => this.pollSavedPeers(), 15000);
+    this.pruneTimer = setInterval(() => this._pruneStalePeers(), 10000);
+    this.ifaceTimer = setInterval(() => this._checkLocalInterfaces(), 12000);
     setTimeout(() => {
       this._checkLocalInterfaces();
       this.broadcastPresence();
@@ -378,18 +379,25 @@ class DiscoveryManager extends EventEmitter {
             lastSeen: Date.now(),
           });
 
-          // Push our own Tailscale address + active Tailscale peers back so Android & other Macs auto-discover us!
+          // Push our own Tailscale address + active Tailscale peers back only when changed or every 60s
+          // so sleeping Android phones aren't hammered with redundant TLS /api/announce handshakes.
           if (isTs && myHost && isTailscaleIp(myHost)) {
             const knownPeers = Array.from(this.peers.values())
               .filter((p) => p.deviceId !== info.deviceId && isTailscaleIp(p.host))
               .map((p) => ({ host: p.host, port: p.port, name: p.name }));
-            postAnnounce(entry.host, entry.port, {
-              deviceId: cfg.deviceId,
-              name: cfg.deviceName,
-              host: myHost,
-              port: cfg.port,
-              knownPeers,
-            });
+            const announceSig = `${cfg.deviceName}|${myHost}|${knownPeers.map((k) => k.host).sort().join(',')}`;
+            const prevAnn = this.lastAnnouncedToPeer.get(info.deviceId);
+            const nowMs = Date.now();
+            if (!prevAnn || prevAnn.sig !== announceSig || nowMs - prevAnn.at >= 60_000) {
+              this.lastAnnouncedToPeer.set(info.deviceId, { at: nowMs, sig: announceSig });
+              postAnnounce(entry.host, entry.port, {
+                deviceId: cfg.deviceId,
+                name: cfg.deviceName,
+                host: myHost,
+                port: cfg.port,
+                knownPeers,
+              });
+            }
           }
         } catch {
           // peer offline or not running lanDrop
@@ -543,7 +551,7 @@ class DiscoveryManager extends EventEmitter {
     const now = Date.now();
     let changed = false;
     for (const [id, peer] of this.peers.entries()) {
-      const ttl = peer.source === 'lan' ? 12000 : 18000;
+      const ttl = peer.source === 'lan' ? 65000 : 50000;
       if (now - peer.lastSeen > ttl) {
         this.peers.delete(id);
         changed = true;

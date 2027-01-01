@@ -285,7 +285,7 @@ class PoolSyncManager extends EventEmitter {
       if (this._getPoolConfig().enabled) {
         this.syncNow().catch(() => {});
       }
-    }, 8000);
+    }, 30000);
     if (this._getPoolConfig().enabled) {
       setTimeout(() => this.syncNow().catch(() => {}), 1200);
     }
